@@ -1,0 +1,443 @@
+---
+title: "integrated_atlas"
+output: html_document
+date: "2026-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# package
+```{r}
+library(tidyverse)
+library(magrittr)
+library(Seurat)
+library(scplotter)
+```
+
+
+# DATA: read data
+```{r}
+hsa_atlas <- readRDS(file = "data/atlas.obj.RDS")
+
+source("aesthetic.R")
+source("funcs/pl_dotplot.R")
+```
+
+# DATA: Organotypic score
+```{r}
+source("funcs/organotypic_scoring.R")
+
+organotypic_clusters <- c("braEC", "lunEC", "livEC", "kidEC", "adrEC", "splEC", "aorEC")
+
+ot_scores <- readRDS("data/scores.organotypic.RDS")
+hsa_degs <- readRDS(file = "data/degs.hsa.RDS")
+adult_degs <- readRDS("data/degs.adult.RDS")
+# Atlas
+hsa_org <- hsa_atlas %>% subset(cluster %in% organotypic_clusters) 
+identical(colnames(hsa_org), ot_scores$cellid)
+hsa_org@meta.data %<>% cbind(ot_scores)
+
+## early fetal
+hsa_org_score_pre <- hsa_org %>% 
+  get_deg_avg_zscore(hsa_degs %>% filter(avg_logFC > log(2) & gene %in% rownames(hsa_atlas) & cluster %in% organotypic_clusters),
+                     group.by = fct_cross(.$cluster, .$stage), do.filter = F)
+hsa_org_score_pre_pivot <- hsa_org_score_pre %>% get_pivot_data() 
+
+## adult
+hsa_org_score_adu <- hsa_org %>% 
+  get_deg_avg_zscore(adult_degs %>% filter(avg_logFC > log(2) & gene %in% rownames(hsa_atlas) & cluster %in% organotypic_clusters),
+                     group.by = fct_cross(.$cluster, .$stage), do.filter = F)
+hsa_org_score_adu_pivot <- hsa_org_score_adu %>% get_pivot_data() 
+
+```
+
+
+# Figure 1e: Atlas Summary
+```{r fig.width=8, fig.height=5}
+hsa_atlas@meta.data %>%
+  rownames_to_column(var = "cell") %>%
+  select(stage, organ, source) %>%
+  unique %>%
+  mutate(Source = if_else(source == "This study", "De novo", "Published")) %>%
+  ggplot(mapping = aes(stage, source, color = organ, shape = Source)) +
+  geom_point(size = 3) +
+  facet_grid(organ~., scales = "free_y", space = "free_y") +
+  scale_color_manual(values = color_organ_atlas)
+```
+
+
+# Figure 1f: Atlas UMAP
+```{r fig.width=5, fig.height=4}
+hsa_atlas %>% DimPlot(group.by = "cluster2", cols = color_cluster2_atlas) + coord_fixed()
+hsa_atlas %>% DimPlot(group.by = "organ", cols = color_organ_atlas)  + coord_fixed()
+hsa_atlas %>% DimPlot(group.by = "stage", cols = color_stage_atlas)  + coord_fixed()
+```
+
+
+# Figure 1g: pan-organ with development
+```{r fig.width=5, fig.height=3}
+hsa_atlas@meta.data %>% 
+  group_by(organ, stage) %>%
+  filter(!((organ == "Brain" & stage == "PCW4") | (organ == "Aorta"))) %>%
+  summarise(sum = n(), n = sum(cluster %in% c("NO-artEC", "NO-unsEC", "NO-venEC")), .groups = "drop_last") %>%
+  ungroup() %>%
+  ggplot(mapping = aes(stage, n/sum, group = organ)) +
+  geom_path(mapping = aes(color = organ), size = 1) + 
+  geom_point(mapping = aes(color = organ), size = 3) +
+  scale_color_manual(values = color_organ) +
+  scale_x_discrete(limits = c(str_c("PCW", 5:22), "Adult")) +
+  scale_y_sqrt() +
+  ggtitle("Non-organotypic vessel-type ECs\nwithin each organ with development") +
+  theme_classic() + RotatedAxis()
+```
+
+# Extended Data Figure 1g: pie chart
+```{r}
+color_cluster_atlas_tmp <- setNames(rep("white", length(color_cluster_atlas)), names(color_cluster_atlas))
+color_cluster_atlas_tmp[c("NO-artEC", "NO-unsEC", "NO-venEC")] <- color_cluster_atlas[c("NO-artEC", "NO-unsEC", "NO-venEC")]
+
+hsa_atlas@meta.data %>% 
+  ggplot() +
+  geom_bar(mapping = aes(1.5, fill = cluster),  position = "fill", width = 1) + 
+  scale_fill_manual(values = color_cluster_atlas_tmp) + 
+  ggnewscale::new_scale_fill() +
+  geom_bar(mapping = aes(1, fill = cluster),  position = "fill", width = 1) + 
+  scale_fill_manual(values = color_cluster_atlas) + 
+  facet_grid(organ~stage, margins = F) + 
+  coord_polar(theta = "y") +
+  theme_void() +
+  theme(panel.spacing = unit(0, "cm"), panel.border = element_rect(fill = NA, color = "black", linewidth = 0.25), 
+        strip.text.x = element_text(hjust = 1, vjust = 1, angle = 45),
+        strip.clip = "off")
+```
+
+
+
+# Supplementary Figure 2b: Atlas - primordial 
+```{r fig.width=8, fig.height=6}
+hsa_org_score_pre %>% as.data.frame() %>% pf_heatmap_rowscaled() 
+hsa_org_score_pre_pivot %>% pf_zscore_violin() + scale_fill_manual(values = c(color_cluster_atlas, color_stage_atlas, other_cluster = "grey80", other_stage = "white")) + NoLegend()
+```
+
+# Supplementary Figure 2c: Atlas - adult 
+```{r fig.width=8, fig.height=6}
+hsa_org_score_adu %>% as.data.frame() %>% pf_heatmap_rowscaled() 
+hsa_org_score_adu_pivot %>% pf_zscore_violin() + scale_fill_manual(values = c(color_cluster_atlas, color_stage_atlas, other_cluster = "grey80", other_stage = "white")) + NoLegend()
+```
+
+
+
+# Figure 2a: pseudo bulk
+To improve the visual presentation, we flipped a few symmetric branches in the hierarchical tree.
+```{r fig.width=8, fig.height=8}
+hsa_org$bulk <- hsa_org@meta.data %$% fct_cross(cluster, stage, sep = "-")
+Idents(hsa_org) <- "bulk"
+hsa_bulk <- AverageExpression(hsa_org, return.seurat = T)
+hsa_bulk@meta.data %<>% cbind(str_split_fixed(rownames(.), "-", n = 2) %>% set_colnames(c("cluster", "stage")))
+hsa_bulk$stage %<>% factor(levels = names(color_stage_atlas))
+hsa_bulk$cluster %<>% factor(levels = organotypic_clusters)
+hsa_bulk$stage_major <- ifelse(hsa_bulk$stage == "Adult", "Adult", "Prenatal")
+
+hsa_bulk %<>% FindVariableFeatures()
+hvgs <- VariableFeatures(hsa_bulk)
+hsa_bulk %<>% RunPCA(features = hvgs, npcs = 50) 
+ElbowPlot(hsa_bulk)
+
+cosineSim <- function(x, y = NULL){
+  if(is.null(y)) y <- x
+  x%*%t(y)/(sqrt(rowSums(x^2) %*% t(rowSums(y^2)))) 
+}
+
+
+phmat <- cosineSim(hsa_bulk@reductions$pca@cell.embeddings[,1:10])
+phhc <- hclust(as.dist(1-phmat), method = "ward.D2")
+phann <- hsa_bulk@meta.data[, c("stage", "cluster", "stage_major")]
+
+pheatmap::pheatmap(
+  phmat, 
+  cluster_rows = phhc, 
+  cluster_cols = phhc,
+  show_rownames = F, show_colnames = F, 
+  annotation_col = phann,
+  annotation_row = phann,
+  annotation_colors = list(stage = color_stage_atlas, cluster = color_cluster_atlas),
+  border_color = NA)
+
+
+```
+
+
+# Figure 2b: organotypic score
+```{r fig.width=3.5, fig.height=8, eval = F}
+hsa_org@meta.data %>%
+  pivot_longer(cols = contains("Score"), names_to = "organotypic", values_to = "score") %>%
+  filter(str_detect(organotypic, pattern = "EC.Score|EC.Adult.Score")) %>%
+  select(cluster, stage, organotypic, score) %>%
+  mutate(cluster2 = as.character(str_sub(organotypic, 1, 5)),
+         facet = case_when(stage == "Adult" ~ "Adult", 
+                           stage %in% c('PCW4', 'PCW5', 'PCW6', 'PCW7', 'PCW8', 'PCW9', 'PCW10', 'PCW11', 'PCW12', 'PCW13') ~ "1st",
+                           stage %in% c('PCW14', 'PCW15', 'PCW16', 'PCW17', 'PCW18', 'PCW20', 'PCW21', 'PCW22') ~ "2nd") %>% 
+           factor(levels = c("1st", "2nd", "Adult")), # stage
+         facet2 = if_else(str_detect(organotypic, "Adult") , "Adult", "Early-fetal") %>% factor(levels = c("Early-fetal", "Adult")) # scoring
+         ) %>%
+  dplyr::filter(cluster == cluster2) %>%
+  dplyr::filter(!(cluster %in% c("aorEC", "adrEC"))) %>%
+  group_by(cluster, stage, facet, facet2) %>%
+  rstatix::get_summary_stats(score, type = c("mean_se"))  %>%
+  ggplot(mapping = aes(facet, mean)) +
+  geom_errorbar(mapping = aes(ymin = mean-se, ymax = mean+se), width = 0.6) +
+  geom_point(mapping = aes(fill = stage), position = "dodge",
+             shape = 21, size = 2) +
+  scale_fill_manual(values = color_stage_atlas) +
+  scale_size_continuous(range = c(0.5,3)) +
+  facet_wrap(cluster~facet2, scales = "free_y", ncol = 2) +
+  labs(y = "specification score")  +
+  theme_bw() +
+  theme(panel.grid = element_blank()) + RotatedAxis()
+
+```
+
+# DATA: Pairwise GSEA
+```{r}
+hsa_atlas_pw_organstage <- readRDS("data/pairwise_gsea.atlas.RDS")
+```
+
+
+# func: heatmap
+```{r fig.width=6, fig.height=8}
+pathHeatmap <- function(gsea_table, sort_num = F, seed = 123, ordered_rownames = FALSE, color_ph = c("white",RColorBrewer::brewer.pal(7, name = "YlOrBr")), ...){
+  split_groups <- gsea_table %>% 
+    select(split, group.1, group.2) %$%
+    unique(c(str_c(split, "::", group.1),
+             str_c(split, "::", group.2))) %>%
+    str_split_fixed(pattern = "::", 2) %>%
+    set_colnames(value = c("split", "group")) %>%
+    as.data.frame() %>%
+    mutate(split = factor(split, levels = unique(gsea_table$split)),
+           group = factor(
+             group, 
+             levels = if(!sort_num) unique(.$group) else {unique(.$group) %>% str_sort(numeric = T) %>% setdiff("Adult") %>% c("Adult")})
+           ) %>%
+    arrange(split, group)
+  
+  gsea_table %>% 
+    mutate(group.0 = if_else(NES > 0, group.1, group.2)) %>%
+    dplyr::filter(p.adjust < 0.25) %>%
+    dplyr::group_by(ID, Description, group.0, split) %>%
+    dplyr::summarise(rank = n()) %>% 
+    pivot_wider(id_cols = ID, 
+                names_from = c(split, group.0), 
+                names_sep = "::",
+                values_from = rank) %>%
+    column_to_rownames("ID") %>%
+    apply(2, replace_na, replace = 0) %>%
+    as.data.frame() %>%
+    dplyr::select(
+      any_of(split_groups %$% str_c(split,"::", group))
+      ) -> phdata
+  
+  
+  
+  colnames(phdata) %>% str_split_fixed(pattern = "::", n = 3) %>% 
+    set_rownames(colnames(phdata)) %>%
+    set_colnames(value = c("group", "organ", "stage")) %>%
+    as.data.frame() %>%
+    mutate(stage = factor(stage, levels = names(color_stage_atlas)),
+           organ = factor(organ, levels = names(color_organ_atlas))) %>%
+    arrange(organ, stage) -> phanno
+  
+  
+  if(ordered_rownames[1] != FALSE){
+    phdata <- phdata[ordered_rownames, ]
+  }
+  
+  set.seed(seed)
+  phdata[,rownames(phanno)] %>% # for order
+    ComplexHeatmap::Heatmap(#cluster_rows = T, #cluster_columns = F,
+             #scale = "row",
+             col = colorRampPalette(color_ph)(length(split_groups$group %>% unique())),
+             na_col = "white", 
+             #row_names_max_width = unit(12, "cm"),
+             top_annotation = HeatmapAnnotation(df = phanno[,c("organ", "stage")], col = list(organ = color_organ, stage = color_stage_atlas)),
+             column_split = phanno$organ, 
+             ...)
+}
+```
+
+# Extended Data Figure 3a: pairwise GSEA heatmap
+```{r fig.width=18, fig.height=10}
+hsa_atlas_pw_organstage$table %>%
+  filter(facet %in% c("p55") | (facet %in% c("KEGG") & ID %in% c("KEGG_TIGHT_JUNCTION", "KEGG_ADHERENS_JUNCTION", "KEGG_GAP_JUNCTION"))) %>%
+  pathHeatmap(
+    km = 12, 
+    cluster_rows = T, clustering_method_rows = "ward.D", clustering_distance_rows = "spearman",
+    #column_km = 5, 
+    cluster_columns = F, clustering_method_columns = "ward.D", clustering_distance_columns = "spearman") 
+
+path_used <- data.frame(
+  pathway = c(
+  "HALLMARK_INTERFERON_ALPHA_RESPONSE", "HALLMARK_INTERFERON_GAMMA_RESPONSE", # interferon
+  "HALLMARK_INFLAMMATORY_RESPONSE", "HALLMARK_IL6_JAK_STAT3_SIGNALING", "HALLMARK_IL2_STAT5_SIGNALING", "HALLMARK_TNFA_SIGNALING_VIA_NFKB", "HALLMARK_COMPLEMENT", "HALLMARK_HYPOXIA", "HALLMARK_APOPTOSIS", "HALLMARK_KRAS_SIGNALING_UP", "HALLMARK_P53_PATHWAY", "HALLMARK_ESTROGEN_RESPONSE_LATE", "HALLMARK_UV_RESPONSE_UP", # inflammation
+  "HALLMARK_MYC_TARGETS_V1", "HALLMARK_MYC_TARGETS_V2", "HALLMARK_E2F_TARGETS", "HALLMARK_G2M_CHECKPOINT","HALLMARK_DNA_REPAIR", # Cell cycle
+  "HALLMARK_OXIDATIVE_PHOSPHORYLATION", "HALLMARK_GLYCOLYSIS", "HALLMARK_MTORC1_SIGNALING", "HALLMARK_UNFOLDED_PROTEIN_RESPONSE",
+  "HALLMARK_FATTY_ACID_METABOLISM", "HALLMARK_REACTIVE_OXYGEN_SPECIES_PATHWAY", "HALLMARK_ADIPOGENESIS",  "HALLMARK_XENOBIOTIC_METABOLISM",  # metabolism
+  #"KEGG_TIGHT_JUNCTION", "KEGG_ADHERENS_JUNCTION",  "HALLMARK_APICAL_JUNCTION",    # cell junction "KEGG_GAP_JUNCTION",
+  "HALLMARK_WNT_BETA_CATENIN_SIGNALING", "HALLMARK_HEME_METABOLISM", "HALLMARK_KRAS_SIGNALING_DN", # Brain-specific
+  "HALLMARK_ANGIOGENESIS", "WP_PDGF_PATHWAY", "PID_FGF_PATHWAY",  "HALLMARK_NOTCH_SIGNALING", "KEGG_VEGF_SIGNALING_PATHWAY", "PID_BMP_PATHWAY", "HALLMARK_TGF_BETA_SIGNALING","PID_ANGIOPOIETIN_RECEPTOR_PATHWAY",  "HALLMARK_HEDGEHOG_SIGNALING", 
+  "HALLMARK_PI3K_AKT_MTOR_SIGNALING"  
+  ),
+  group = c(
+    rep("Interferon response", 2),
+    rep("Inflammation", 11),
+    rep("Cell cycle", 5),
+    rep("Metabolism1", 3), rep("Metabolism2", 5), #rep("Metabolism", 8),
+    rep("Brain-specific", 3),
+    rep("Angiogenesis", 10)
+  )
+) %>% mutate(group = factor(group, levels =  c("Interferon response","Inflammation", "Cell cycle", 
+                                               "Metabolism1", "Metabolism2",  #"Metabolism", 
+                                               "Brain-specific","Angiogenesis")))
+
+hsa_atlas_pw_organstage$table %>%
+  filter(facet %in% c("p55") | (facet %in% c("KEGG") & ID %in% c("KEGG_TIGHT_JUNCTION", "KEGG_ADHERENS_JUNCTION", "KEGG_GAP_JUNCTION"))) %>%
+  filter(ID %in% path_used$pathway) %>%
+  pathHeatmap(ordered_rownames = path_used$pathway, cluster_rows = F, cluster_columns = F, 
+              row_split = path_used$group, row_title_rot = 0, row_title_side = "right", row_names_max_width = unit(12, "cm"),
+              ) -> phdata
+
+draw(phdata)
+
+```
+
+
+# Figure 2g: dynamic smooth grid
+```{r fig.width=4, fig.height=8}
+phorder <- row_order(phdata) 
+
+lapply(1:length(phorder), function(i){
+  data.frame(cluster = rep(names(phorder)[i], length(phorder[[i]])), order = phorder[[i]])
+}) %>% bind_rows() %>% arrange(order) %>% cbind(phdata@matrix) %>%
+  rownames_to_column("ID") %>%
+  pivot_longer(cols = starts_with("_ALL_")) %>%
+  cbind(str_split_fixed(.$name, "::", 3) %>% set_colnames(c("group", "organ", "stage"))) %>%
+  mutate(stage = factor(stage, levels = names(color_stage_atlas)),
+         organ = factor(organ, levels = names(color_organ_hsa))) %>%
+  mutate(stage_num = as.numeric(stage)) -> dynaData
+
+lapply(dynaData$cluster %>% unique, function(i) {
+  lapply(dynaData$organ %>% unique, function(j) {
+    cdata <- dynaData %>% filter(cluster == i & organ == j) %>% filter(stage != "Adult")
+    xx <- seq(cdata$stage_num %>% min, cdata$stage_num %>% max, by = 0.1)
+    data.frame(
+      x = str_c("num",xx),
+      y = predict(loess(value~stage_num, cdata), data.frame(stage_num = xx)),
+      cluster = i, organ = j)
+  }) %>% bind_rows() 
+}) %>% bind_rows() %>% 
+  pivot_wider(id_cols = c(cluster,organ), names_from = x, values_from = y)  %>%
+  as.data.frame() %>%
+  set_rownames(value = str_c("row",1:nrow(.))) -> prenatalData
+
+# adult data
+dynaData %>% filter(stage == "Adult") %>%
+  group_by(cluster, organ) %>%
+  summarise(value = mean(value)) %>%
+  as.data.frame() %>%
+  rbind(
+    data.frame(cluster = unique(.$cluster),
+               organ = "Adrenal",
+               value = NA)
+  ) %>% 
+  rbind(
+    data.frame(cluster = unique(.$cluster),
+               organ = "Aorta",
+               value = NA)
+  ) %>% 
+  mutate(organ = factor(organ, levels = levels(prenatalData$organ))) %>%
+  arrange(cluster, organ) %>%
+  set_rownames(value = str_c("row",1:nrow(.))) -> adultData
+
+# prenatal
+color_ph <- c("white",RColorBrewer::brewer.pal(7, name = "YlOrBr"))
+color_ph <- RColorBrewer::brewer.pal(11, name = "RdYlBu") %>% rev
+color_prenatal <- colorRampPalette(color_ph)(max(dynaData$value)+1)[seq_len(max(prenatalData[,-c(1,2)], na.rm = T) + 1)]
+color_adult <- colorRampPalette(color_ph)(max(dynaData$value)+1)[seq_len(max(adultData[,-c(1,2)], na.rm = T) + 1)]
+
+# prenatal
+pheatmap::pheatmap(
+  prenatalData[,-c(1,2)], cluster_rows = F, cluster_cols = F,
+  border_color = NA, na_col = "grey90", 
+  #gaps_row = cumsum(rep(7, 7)), 
+  gaps_row = cumsum(rep(7, 6)), 
+  color = color_prenatal, 
+  annotation_row = prenatalData[,c(1,2)] %>% as.data.frame(),
+  annotation_colors = list(organ = color_organ_hsa)
+  )
+
+# adult
+pheatmap::pheatmap(
+  adultData[,-c(1,2),drop = F] %>% as.data.frame(), cluster_rows = F, cluster_cols = F,
+  border_color = NA, na_col = "grey90", 
+  #gaps_row = cumsum(rep(7, 7)), 
+  gaps_row = cumsum(rep(7, 6)), 
+  color = color_adult,
+  annotation_row = adultData[,c(1,2)] %>% as.data.frame(),
+  annotation_colors = list(organ = color_organ_hsa))
+```
+
+# Extended Data Figure 3b: cell cycle Phase
+```{r fig.width=10, fig.height=2}
+cycling_prop <- function(x, by) {
+    groups <- sort(unique(by))
+    tapply(x, by, function(i){
+      sum(i %in% c("S", "G2/M"))/length(i)
+    })
+  }
+
+hsa_org@meta.data %>% 
+  filter(organ %in% c("Brain", "Lung", "Liver", "Kidney",  "Spleen")) %>%
+  mutate(cluster = factor(cluster, levels = names(sort(cycling_prop(Phase, cluster), decreasing = T)))) %>%
+  ggplot() +
+  geom_bar(mapping = aes(stage, fill = Phase), position = "fill", width = 0.75) +
+  scale_fill_manual(values = color_phase) +
+  facet_wrap(~organ, nrow = 1, scales = "free_x", space = "free_x") +
+  theme_light() + RotatedAxis() +
+  labs(x = NULL, y = NULL)
+```
+
+# Extended Data Figure 3d
+Change `Metabolism1` to `Metabolism2` to get plot for `Metabolism2` 
+```{r fig.width=3.5, fig.height=2.5}
+organotypic_organs <- c("Brain", "Lung", "Liver", "Kidney", "Adrenal", "Spleen", "Aorta")
+
+dynaData %>% filter(cluster == "Metabolism1") %>%
+  pivot_wider(id_cols = c(ID, organ), names_from = stage, values_from = value)
+
+xx <- c()
+yy <- c()
+for(i in organotypic_organs){
+  x_meta <- prenatalData %>% filter(cluster == "Metabolism1" & organ == i) %>% extract(,-c(1,2)) %>% as.numeric() %>% na.omit()
+  x_cc <- prenatalData %>% filter(cluster == "Cell cycle" & organ == i) %>% extract(,-c(1,2)) %>% as.numeric() %>% na.omit()
+  res <- cor.test(x_cc, x_meta)
+  xx %<>% c(res$estimate)
+  yy %<>% c(res$p.value)
+}
+xx %<>% setNames(nm = organotypic_organs)
+yy %<>% setNames(nm = organotypic_organs)
+
+data.frame(cor = xx, pval = yy, padj = p.adjust(yy)) %>% 
+  rownames_to_column(var = "organ") %>% 
+  mutate(organ = factor(organ, levels = organotypic_organs %>% rev)) %>%
+  mutate(padj_log10 = -log10(padj)) %>%
+  ggplot(aes(x = cor, y = organ)) + 
+  geom_segment(aes(x = 0, xend = cor, y = organ, yend = organ),
+               color = "black", size = 1) +   
+  geom_point(aes(color = padj_log10), size = 5) +
+  scale_color_distiller(palette = "YlOrRd", direction = 1)+
+  labs(title = "Correlation between Cell cycle and Metabolism", x = "Pearson correlation coefficient", y = "Organ") +
+  theme_classic()
+
+```
+

@@ -1,0 +1,321 @@
+---
+title: "primordium"
+output: html_document
+date: "2026-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, collapse = T,
+                      message=T, warning=F, #cache = F, 
+                      dpi = 100)
+
+```
+
+
+# package
+```{r}
+library(tidyverse)
+library(magrittr)
+library(Seurat)
+library(scplotter)
+
+source("aesthetic.R")
+source("funcs/pl_dotplot.R")
+
+```
+
+
+# DATA: read data
+```{r}
+hsa_mnn <- readRDS(file = "data/hsa.obj.RDS")
+mcc_mnn <- readRDS(file = "data/mcc.obj.RDS")
+mmu_mnn <- readRDS(file = "data/mmu.obj.RDS")
+
+hsa_degs <- readRDS(file = "data/degs.hsa.RDS")
+mcc_degs <- readRDS(file = "data/degs.mcc.RDS")
+mmu_degs <- readRDS(file = "data/degs.mmu.RDS")
+```
+
+# get all_meta
+```{r}
+# all in one meta.data 
+lapply(list(hsa_mnn, mcc_mnn, mmu_mnn), function(x){
+  x@meta.data %>% 
+    rownames_to_column("CellID") %>%
+    dplyr::select(CellID, Species, scRNA_seq, Experiment_merge, Organ, Stage, Embryo, Phase, Cluster, 
+           nCount_RNA, nFeature_RNA, rMT_RNA, Venous_score1, Arterial_score1, S.Score, G2M.Score) %>%
+    set_rownames(str_c(.$Species %>% tolower(), .$CellID, sep = "_"))
+}) %>% bind_rows() %>%
+  mutate(Stage = factor(Stage, levels = c(str_c(c(7,8,9,12), " PCW"), "E14.5", "E16.5", "E14.5*"))) -> all_meta
+```
+
+# Supplementary Figure 1b: samples and organs
+```{r qc_sample, fig.width=6.5, fig.height=3.3}
+all_meta %>%
+  distinct(Species, Organ, Stage, Embryo, scRNA_seq) %>%
+  arrange(Stage) %>%
+  mutate(Embryo = factor(Embryo, levels = unique(Embryo))) %>%
+  ggplot() +
+  geom_point(mapping = aes(fct_cross(Embryo), Organ, 
+                           shape = scRNA_seq, 
+                           color = Organ),
+             show.legend = c(color= F),
+             size = 3) +
+  facet_grid(~Species + Stage, scales = "free_x", space = "free") +
+  scale_color_manual(values = color_organ) +
+  scale_y_discrete(limits = rev) +
+  labs(x = "Embryo", y = "Organ") 
+  
+```
+
+
+# Supplementary Figure 1c: cell numbers
+```{r qc_cell_number, fig.width=6.5, fig.height=3}
+all_meta %>%
+  ggplot() +
+  geom_bar(mapping = aes(y =Organ, fill = Organ),
+           #show.legend = F,  
+           width = 0.8) +
+  geom_text(mapping = aes(y = Organ, label = stat(count)), 
+            stat = "count", 
+            hjust = 1.1, vjust = 0.4, size = 4,
+            color = "white") +
+  facet_grid(~Species + Stage) +
+  scale_fill_manual(values = color_organ) +
+  scale_y_discrete(limits = rev) +
+  scale_x_log10(expand = expansion(mult = c(0, 0.1))) 
+```
+
+# Supplementary Figure 1d: nGene & nUMI
+```{r qc_ngene_numi, fig.width=4,fig.height=3}
+all_meta %>%
+  mutate(nUMI_log1p = log1p(nCount_RNA)) %>% 
+  mutate(nGene_k = nFeature_RNA/1000) %>% 
+  dplyr::select(Species, scRNA_seq, Organ,nGene_k, nUMI_log1p) %>% 
+  pivot_longer(cols = c("nGene_k", "nUMI_log1p")) %>% 
+  mutate(name = factor(name, levels = c("nUMI_log1p", "nGene_k")))  %>% 
+  ggplot(mapping = aes(scRNA_seq, value)) +
+  geom_violin(mapping = aes(fill = scRNA_seq), scale = "width") +
+  geom_boxplot(width = 0.3, outlier.shape = NA) + 
+  facet_grid(name~Species, scales = "free", space = "free_x") + 
+  labs(x = NULL, y = "nUMI in log1p and nGene in k") + 
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.1))) 
+```
+
+
+# Supplementary Figure 1e: violin
+```{r EC_feature_violin, fig.width=4, fig.height=3.5}
+select_genes <- c("PECAM1", "CD34", "CDH5", "KDR")
+
+rbind(
+  hsa_mnn %>% FetchData(vars = select_genes) %>% apply(1, ExpMean) %>% as.data.frame() %>% set_colnames("ECscore") %>% rownames_to_column() %>% mutate(Species = "Human", Organ = hsa_mnn$Organ),
+  mcc_mnn %>% FetchData(vars = select_genes) %>% apply(1, ExpMean) %>% as.data.frame() %>% set_colnames("ECscore") %>% rownames_to_column() %>% mutate(Species = "Macaque", Organ = mcc_mnn$Organ),
+  mmu_mnn %>% FetchData(vars = select_genes %>% tolower() %>% Hmisc::capitalize()) %>% apply(1, ExpMean) %>% as.data.frame() %>% set_colnames("ECscore") %>% rownames_to_column() %>% mutate(Species = "Mouse", Organ = mmu_mnn$Organ)
+) %>% 
+  ggplot() +
+  geom_violin(mapping = aes(Organ, ECscore,fill = Organ), 
+              show.legend = F, scale = "width") +
+  geom_boxplot(mapping = aes(Organ, ECscore),
+               width = 0.3,
+               outlier.shape = NA) +
+  facet_grid(Species~.) +
+  scale_fill_manual(values = color_organ) +
+  labs(y = "Average expression of EC markers") 
+```
+
+# Figure 1b: EC atlas UMAP
+```{r UMAP_human_macaque, fig.width=5, fig.height=4}
+## human
+hsa_mnn %>% DimPlot(group.by = "Cluster", cols = color_cluster_hsa)
+hsa_mnn %>% DimPlot(group.by = "Organ", cols = color_organ_hsa) 
+## macaque
+mcc_mnn %>% DimPlot(group.by = "Cluster", cols = color_cluster_mcc)
+mcc_mnn %>% DimPlot(group.by = "Organ", cols = color_organ_mcc)
+```
+
+# Supplementary Figure 1f: EC atlas UMAP
+```{r UMAP_mouse, fig.width=5, fig.height=4}
+## mouse
+mmu_mnn %>% DimPlot(group.by = "Cluster", cols = color_cluster_mmu)
+mmu_mnn %>% DimPlot(group.by = "Organ", cols = color_organ_mmu)
+```
+
+
+# Supplementary Figure 1g: UMAP strt
+```{r fig.width=8, fig.height=4}
+hsa_mnn %>% CellDimPlot(group_by = "Cluster", cols = color_cluster_hsa, facet_by = "scRNA_seq") 
+hsa_mnn %>% CellDimPlot(group_by = "Organ", cols = color_organ_hsa, facet_by = "scRNA_seq")
+
+mmu_mnn %>% CellDimPlot(group_by = "Cluster", cols = color_cluster_hsa, facet_by = "scRNA_seq") 
+mmu_mnn %>% CellDimPlot(group_by = "Organ", cols = color_organ_hsa, facet_by = "scRNA_seq")
+```
+
+
+# Supplementary Figure 1h: UMAP stage
+```{r fig.width=5, fig.height=4}
+hsa_mnn %>% DimPlot(group.by = "Stage", cols = color_stage_hsa)
+mcc_mnn %>% DimPlot(group.by = "Stage", cols = color_stage_mcc)
+mmu_mnn %>% DimPlot(group.by = "Stage", cols = color_stage_mmu)
+
+```
+
+
+
+# Supplementary Figure 1i: COL15A1 in Aorta 
+```{r dotplot_COL15A1_Aorta, fig.width=3, fig.height=4}
+hsa_aorta <- hsa_mnn[, hsa_mnn$Cluster %in% c("aorEC", "NO-artEC", "NO-unsEC", "NO-venEC", "lymEC", "ADAMTS5+ EC") & hsa_mnn$Organ == "Aorta"]
+pl_dotplot(hsa_aorta %>% GetAssayData(), features = c("ADAMTS5", "COL15A1", "PRND", "LYVE1"), group_by = hsa_aorta$Cluster, gradientn_colors = color_dotplot_hsa) + coord_fixed()
+
+```
+
+# DATA: Excluding Non-representative cells
+```{r}
+filter_ec <- function(x,
+                      pairs = c(braEC = "Brain",  lunEC = "Lung",  livEC = "Liver",
+                                kidEC = "Kidney", adrEC = "Adrenal",
+                                splEC = "Spleen", aorEC = "Aorta"),
+                      drop  = "ADAMTS5+ EC") {
+  md   <- if (inherits(x, "Seurat")) x@meta.data else x
+  i    <- match(md$Cluster, names(pairs))
+  keep <- (is.na(i) | md$Organ == pairs[i]) & !(md$Cluster %in% drop)
+  keep[is.na(keep)] <- FALSE
+  if (inherits(x, "Seurat")) subset(x, cells = rownames(md)[keep]) else md[keep, ]
+}
+
+hsa_mnn %<>% filter_ec()
+mcc_mnn %<>% filter_ec()
+mmu_mnn %<>% filter_ec()
+
+all_meta %<>% filter_ec()
+```
+
+
+# Figure 1c: Cluster Pie-chart
+# Supplementary Figure 1k: Cluster Pie-chart
+```{r pie_cluster, fig.width=4.5, fig.height=5}
+all_meta %>% 
+  ggplot() +
+  geom_bar(mapping = aes(1, fill = Cluster), position = "fill") +
+  scale_fill_manual(values = color_cluster) +
+  facet_grid(Organ~Species) +
+  theme_void() +
+  coord_polar(theta = "y") +
+  labs(x = NULL, y = NULL, 
+       title = "Proportion of different clusters in each Organ") +
+  theme(panel.spacing = unit(-0.1, "cm"))
+
+```
+
+# Extended Data Figure 1a: DotPlot of top 5 DEGs
+```{r fig.width=5, fig.height=9}
+hsa_mnn %>% pf_top_dotplot(hsa_degs %>% dplyr::filter(pct.1 > 0.25 & pct.2 < 0.5), gradient_colors = color_dotplot_hsa)
+mcc_mnn %>% pf_top_dotplot(mcc_degs %>% filter(!grepl(pattern = "^ENSMMUG", x = .$gene, perl = T)) %>% dplyr::filter(pct.1 > 0.25 & pct.2 < 0.5), gradient_colors = color_dotplot_mcc)
+mmu_mnn %>% pf_top_dotplot(mmu_degs %>% dplyr::filter(pct.1 > 0.25 & pct.2 < 0.5), gradient_colors = color_dotplot_mmu)
+```
+
+
+# Extended Data Figure 1b: DotPlot 
+```{r fig.width=3.5, fig.height=4}
+pl_dotplot(mmu_mnn %>% GetAssayData(), features = c("Gja4", "Gja5", "Ackr1", "Nr2f2", "Prox1", "Pdpn"), group_by = mmu_mnn$Cluster, gradientn_colors = color_dotplot_mmu) + coord_fixed(0.8)
+```
+
+# Extended Data Figure 1c: Heatmap
+```{r heatmap_degs, fig.width=3, fig.height=7}
+pf_deg_heatmap <- function(degs = NULL,main = "Heatmap", clustering_cols = F, ...){
+  data <- degs %>% dplyr::select(brEC:lyEC)
+  rownames(data) <- str_c("g", 1:nrow(data))
+  table(degs$cluster) -> geneNum
+  main_text <- str_c(str_glue("{names(geneNum)}={geneNum}"), collapse = ", ")
+  
+  annot_row <- data.frame(row.names = rownames(data),
+                          Cluster = degs$cluster)
+  #require(pheatmap)
+  pheatmap::pheatmap(mat = data, 
+         cluster_rows = F, cluster_cols = clustering_cols, 
+         clustering_distance_cols = "correlation", clustering_method = "ward.D",
+         #clustering_distance_cols = "euclidean", clustering_method = "ward.D",
+         scale = "row", show_rownames = F,
+         color = colorRampPalette(c("blue2", "grey100", "red2"))(51),
+         main = str_wrap(str_c(main, "\n", main_text), width = 20), 
+         annotation_row = annot_row,
+         annotation_colors = list(Cluster = color_cluster), 
+         fontsize = 6, fontsize_col = 8,
+         ...)
+}
+
+hsa_degs %>% pf_deg_heatmap(main = "hsa") #, filename = "hsa.pdf" dplyr::filter(cluster != "ADAMTS5+ EC") %>% 
+mcc_degs %>% pf_deg_heatmap(main = "mcc") # , filename = "mcc.pdf"
+mmu_degs %>% pf_deg_heatmap(main = "mmu") # , filename = "mmu.pdf"
+```
+
+# Extended Data Figure 1f: Phase Barplot
+```{r barplot_phase, fig.width=4, fig.height=3}
+pl_barplot_phase_by_cluster <- function(object, cols = color_phase) {
+  cycling_prop <- function(x, by) {
+    groups <- sort(unique(by))
+    tapply(x, by, function(i){
+      sum(i %in% c("S", "G2/M"))/length(i)
+    })
+  }
+  
+  object@meta.data %>% 
+    mutate(Cluster = factor(Cluster, levels = names(sort(cycling_prop(Phase, Cluster), decreasing = T)))) %>%
+    ggplot() +
+    geom_bar(mapping = aes(Cluster, fill = Phase), position = "fill", width = 0.75) +
+    scale_fill_manual(values = cols) +
+    theme_light() + RotatedAxis() +
+    labs(x = NULL, y = NULL, title = "Proportion of different phases \nin each Cluster") +
+    coord_fixed(length(levels(object$Cluster))/2)
+}
+
+hsa_mnn %>% pl_barplot_phase_by_cluster()
+mcc_mnn %>% pl_barplot_phase_by_cluster()
+mmu_mnn %>% pl_barplot_phase_by_cluster()
+```
+
+# Figure 1d: DotPlot
+```{r F1d, fig.width=4, fig.height=4}
+select_genes <- c("MFSD2A", "FOXF2", "FOXF1", "CA4", "CLEC1B", "OIT3", "PBX1", "IRX3", "ZBTB16", "FGF12", "LOX", "GJA5", "GJA4", "MEOX2", "ACKR1", "PROX1", "PDPN")
+pl_dotplot(hsa_mnn %>% GetAssayData(), group_by = hsa_mnn$Cluster, features = select_genes, gradientn_colors = color_dotplot_hsa, do_scale = T) + coord_fixed(0.7)
+pl_dotplot(mcc_mnn %>% GetAssayData(), group_by = mcc_mnn$Cluster, features = select_genes, gradientn_colors = color_dotplot_mcc, do_scale = T) + coord_fixed(0.7)
+
+```
+
+# DATA: Organotypic score
+```{r}
+source("funcs/organotypic_scoring.R")
+
+organotypic_clusters <- c("braEC", "lunEC", "livEC", "kidEC", "adrEC", "splEC", "aorEC")
+
+# human primordium
+hsa_org0_score <- hsa_mnn %>% subset(Cluster %in% organotypic_clusters) %>% 
+  get_deg_avg_zscore(hsa_degs %>% filter(avg_logFC > log(2) & gene %in% rownames(hsa_mnn) & cluster %in% organotypic_clusters), 
+                     group.by = fct_cross( .$Cluster, .$Stage,))
+hsa_org0_score_pivot <- hsa_org0_score %>% get_pivot_data() 
+
+# macaque primordium
+mcc_org0_score <- mcc_mnn %>% subset(Cluster %in% organotypic_clusters) %>% 
+  get_deg_avg_zscore(mcc_degs %>% filter(avg_logFC > log(2) & gene %in% rownames(mcc_mnn) & cluster %in% organotypic_clusters), 
+                     group.by = fct_cross( .$Cluster, .$Stage,))
+mcc_org0_score_pivot <- mcc_org0_score %>% get_pivot_data() 
+
+# mouse primordium
+mmu_mnn$Stage2 <- plyr::mapvalues(mmu_mnn$Stage, "E14.5*", "E14.5")
+mmu_org0_score <- mmu_mnn %>% subset(Cluster %in% organotypic_clusters) %>% 
+  get_deg_avg_zscore(mmu_degs %>% filter(avg_logFC > log(2) & gene %in% rownames(mmu_mnn) & cluster %in% organotypic_clusters), 
+                     group.by = fct_cross( .$Cluster, .$Stage2,))
+mmu_org0_score_pivot <- mmu_org0_score %>% get_pivot_data() 
+```
+
+
+# Supplementary Figure 2a: primordial 
+```{r heatmap_deg2_stage, fig.width=6.5, fig.height=6}
+hsa_org0_score %>% as.data.frame() %>% pf_heatmap_rowscaled()
+hsa_org0_score_pivot %>% pf_zscore_violin() + scale_fill_manual(values = c(color_cluster_hsa, color_stage_hsa, other_cluster = "grey80", other_stage = "white")) + NoLegend()
+
+mcc_org0_score %>% as.data.frame() %>% pf_heatmap_rowscaled()
+mcc_org0_score_pivot %>% pf_zscore_violin() + scale_fill_manual(values = c(color_cluster_mcc, color_stage_mcc, other_cluster = "grey80", other_stage = "white")) + NoLegend()
+
+mmu_org0_score %>% as.data.frame() %>% pf_heatmap_rowscaled()
+mmu_org0_score_pivot %>% pf_zscore_violin() + scale_fill_manual(values = c(color_cluster_mmu, color_stage_mmu, other_cluster = "grey80", other_stage = "white")) + NoLegend()
+```

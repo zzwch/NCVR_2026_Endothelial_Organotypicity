@@ -1,0 +1,222 @@
+---
+title: "fetal_adult"
+output: html_document
+date: "2026-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# package
+```{r}
+library(tidyverse)
+library(magrittr)
+library(Seurat)
+```
+
+
+# DATA: read data
+```{r}
+hsa_atlas <- readRDS(file = "data/atlas.obj.RDS")
+
+organotypic_clusters <- c("braEC", "lunEC", "livEC", "kidEC", "splEC")
+hsa_pri_adu <- hsa_atlas[,hsa_atlas$stage == "Adult" | (hsa_atlas$source == "This study" & hsa_atlas$cluster %in% organotypic_clusters)]
+hsa_pri_adu$stage2 <- if_else(hsa_pri_adu$stage == "Adult", "Adult", "Early-fetal") %>% factor(levels = c("Early-fetal", "Adult"))
+Idents(hsa_pri_adu) <- "stage2"
+
+
+ins_list <- readRDS("data/degs.fetal_adult.organotypic.RDS")
+ins_go1 <- readRDS("data/go.fetal_adult.organotypic.RDS")
+ins_go2 <- readRDS("data/go.fetal_adult.non-organotypic.RDS")
+
+
+pri_adu_degs <- readRDS(file = "data/degs.fetal_adult.RDS")
+adult_degs <- readRDS("data/degs.adult.RDS")
+hsa_degs <- readRDS("data/degs.hsa.RDS")
+
+source("aesthetic.R")
+```
+# Extended Data Figure 2a: degs
+```{r eval = F, fig.width=5, fig.height=4, eval = F}
+
+```
+
+
+# Extended Data Figure 2a: go
+```{r fig.width=15, fig.height=10, eval = F}
+sapply(organotypic_clusters, function(x){ 
+  ins_go1[[x]] %>% clusterProfiler::dotplot(showCategory = 5, title = x) + RotatedAxis()
+  }, simplify = F) %>% wrap_plots()
+```
+
+# Extended Data Figure 2d: go
+
+```{r fig.width=10, fig.height=8, eval = F}
+ins_go2 %>% dotplot(showCategory = 5) + RotatedAxis()
+```
+
+# Extended Data Figure 2b: volcano
+```{r}
+scRNAtoolVis::jjVolcano(
+  pri_adu_degs %>% 
+    mutate(avg_log2FC = avg_logFC %>% exp() %>% log2,
+           cluster = group), 
+  legend.position = c(0.9,0.95), topGeneN = 10, pSize = 1, 
+  tile.col = color_cluster_atlas, cluster.order = c("braEC", "lunEC", "livEC", "kidEC", "splEC"))
+
+```
+
+
+# Extended Data Figure 2c: venn
+```{r fig.width=5, fig.height=4, eval = F}
+ins_list2 <- list()
+for(i in c("braEC", "lunEC", "livEC", "kidEC", "splEC")){
+  data_list <- list(org_adult = adult_degs %>% filter(cluster == i) %>% pull(gene),
+         org_pri = hsa_degs %>% filter(cluster == i) %>% pull(gene),
+         Adult = pri_adu_degs %>% 
+           filter(group == i) %>%
+           filter(cluster == "Adult") %>%
+           pull(gene),
+         Primordium =  pri_adu_degs %>% 
+           filter(group == i) %>%
+           filter(cluster == "Early-fetal") %>%
+           pull(gene)
+         ) %>% lapply(intersect, y = rownames(hsa_atlas))
+  #Vennerable::plot(Vennerable::Venn(data_list[c("org_pri", "org_adult")]))
+  ins <- Vennerable::Venn(data_list)
+  ins_list2 %<>% c(list(
+    I = c(ins@IntersectionSets$`1110`, ins@IntersectionSets$`1100`, ins@IntersectionSets$`1101`),
+    IIa = intersect(hsa_degs %>% filter(cluster == i) %>% pull(gene), ins@IntersectionSets$`0101`),
+    IIb = intersect(hsa_degs %>% filter(cluster == i) %>% pull(gene), c(ins@IntersectionSets$`0100`, ins@IntersectionSets$`0110`)),
+    IIIa = intersect(adult_degs %>% filter(cluster== i) %>% pull(gene),ins@IntersectionSets$`1010`),
+    IIIb = intersect(adult_degs %>% filter(cluster== i) %>% pull(gene), c(ins@IntersectionSets$`1000`, ins@IntersectionSets$`1001`)),
+    IV = ins@IntersectionSets$`0001`,
+    V = ins@IntersectionSets$`0010`) %>%
+    set_names(str_c(names(.), "_", i)))
+  
+  #ins
+  
+  # to https://www.deepvenn.com/
+  # data_list$org_adult %>% writeClipboard()
+  # data_list$org_pri %>% writeClipboard()
+  # data_list$Adult %>% writeClipboard()
+  # data_list$Primordium %>% writeClipboard()
+
+}
+
+# ins_list2 %>% imap(function(x, y) message(y, ": ",length(x)))
+```
+
+
+
+# Figure 2c: venn 
+```{r}
+mer_degs <- merge(adult_degs, hsa_degs, by = c("cluster", "gene")) %>%
+  mutate(combined.pval = NA, 
+         combined.avg = NA)
+
+for(i in 1:nrow(mer_degs)){
+  mer_degs[i,"p_val_adj"] <- metap::minimump(mer_degs[i,c("p_val_adj.x", "p_val_adj.y")] %>% na.omit())$p
+  mer_degs[i,"avg_logFC"] <- exp(mean(log(mer_degs[i,c("avg_logFC.x", "avg_logFC.y")] %>% as.numeric() %>% na.omit())))
+}
+
+mer_degs %<>% arrange(cluster, p_val_adj, desc(avg_logFC))
+
+
+for(i in c("braEC", "lunEC", "livEC", "kidEC", "splEC")){
+  Vennerable::plot(Vennerable::Venn(
+    list(Primordium = hsa_degs %>% filter(cluster == i) %>% pull(gene),
+         Adult = adult_degs %>% filter(cluster == i) %>% pull(gene))))
+}
+```
+
+# DATA: interferon_genes
+```{r}
+ins_go2@compareClusterResult %>% 
+  filter(str_detect(Description, pattern = "interferon")) %>%
+  filter(str_detect(Cluster, "dev_up")) %>%
+  pull(geneID) %>%
+  sapply(str_split, pattern = "/") %>% unlist() %>%
+  unname() %>% unique() -> interferon_genes
+
+```
+
+# Figure 2d (left): cross-stage conserved
+```{r fig.width=4, fig.height=6}
+mer_degs %>% group_by(cluster) %>% slice_head(n = 8) %>% pull(gene) -> spec_genes
+
+hsa_pri_adu %>% GetAssayData() %>%
+  pl_dotplot(
+    features = spec_genes,
+    group_by = hsa_pri_adu$cluster2, 
+                 gradientn_colors = color_dotplot_hsa)  + coord_fixed(0.8)
+```
+
+# Figure 2c (right): cross-stage specific  
+```{r fig.width=3.5, fig.height=8}
+# adult-specific
+adu_degs <- merge(adult_degs, hsa_degs, by = c("cluster", "gene"), all.x = T) %>% 
+  filter(is.na(p_val.y))  %>% arrange(cluster, p_val_adj.x, desc(avg_logFC.x)) %>% 
+  filter(gene %in% rownames(hsa_pri_adu))
+hsa_pri_adu[,hsa_pri_adu$source == "This study" ] %>% 
+  FetchData(vars = c("cluster")) %>% pull("cluster") %>% as.character( ) -> pri_by
+hsa_pri_adu[,hsa_pri_adu$source == "This study" ] %>% 
+  FetchData(vars = c(adu_degs$gene %>% unique)) %>% 
+  is_greater_than(0) %>% 
+  apply(2, function(x) tapply(x, list(pri_by), function(y) sum(y)/length(y))) %>% t() -> pri_df
+adu_degs %<>% mutate(prenatal = pri_df[cbind(match(adu_degs$gene, rownames(pri_df)), match(adu_degs$cluster, colnames(pri_df)))], .before = cluster)
+
+# pri-specific
+pri_degs <- merge(hsa_degs, adult_degs , by = c("cluster", "gene"), all.x = T) %>% 
+  filter(is.na(p_val.y))  %>% arrange(cluster, p_val_adj.x, desc(avg_logFC.x)) %>%
+  filter(gene %in% rownames(hsa_pri_adu))
+hsa_pri_adu[,hsa_pri_adu$source != "This study" ] %>% 
+  FetchData(vars = c("cluster")) %>% pull("cluster") %>% as.character( ) -> adu_by
+hsa_pri_adu[,hsa_pri_adu$source != "This study" ] %>% 
+  FetchData(vars = c(pri_degs$gene %>% unique)) %>% 
+  is_greater_than(0) %>% 
+  apply(2, function(x) tapply(x, list(adu_by), function(y) sum(y)/length(y))) %>% t() -> adu_df
+pri_degs %<>% mutate(adult = adu_df[cbind(match(pri_degs$gene, rownames(adu_df)), match(pri_degs$cluster, colnames(adu_df)))], .before = cluster)
+
+# save(adu_degs, pri_degs, file = "data_revised/stage-specific_organotypic_genes.RData")
+
+c(adu_degs %>% filter(prenatal < 0.5) %>% group_by(cluster) %>% slice_head(n = 4) %>% pull(gene), 
+  pri_degs %>% filter(adult < 0.5) %>% group_by(cluster) %>% slice_head(n = 4) %>% pull(gene)) -> spec_genes
+
+hsa_pri_adu %>% GetAssayData() %>%
+  pl_dotplot(
+    features = spec_genes,
+    group_by = hsa_pri_adu$cluster2, 
+                 gradientn_colors = color_dotplot_hsa) 
+
+```
+
+# Figure 2f: ribosome + interferon
+```{r fig.width=6, fig.height=3}
+# primordium vs adult
+genes_used <- grep("^RPL|^RPS", rownames(hsa_pri_adu), value = T)
+hsa_pri_adu %<>% AddModuleScore(features = list(genes_used), name = "ribosome")
+hsa_pri_adu %<>% AddModuleScore(features = list(interferon_genes), name = "interferon")
+
+hsa_pri_adu$expr_ac <- hsa_pri_adu[genes_used,] %>% 
+  GetAssayData() %>% apply(2, mean)
+
+# ribosome
+hsa_pri_adu@meta.data %>%
+  filter(cluster %in% c("braEC", "lunEC", "livEC", "kidEC", "splEC")) %>%
+  ggplot(mapping = aes(stage2, ribosome1)) +
+  geom_violin(mapping = aes(fill = stage2), scale = "width") +
+  geom_boxplot(outlier.shape = NA, width = 0.3) +
+  ggpubr::stat_compare_means() +
+  facet_wrap(~cluster, nrow = 1)
+
+# interferon
+hsa_pri_adu@meta.data %>%
+  filter(cluster %in% c("braEC", "lunEC", "livEC", "kidEC", "splEC")) %>%
+  ggplot(mapping = aes(stage2, interferon1)) +
+  geom_violin(mapping = aes(fill = stage2), scale = "width") +
+  geom_boxplot(outlier.shape = NA, width = 0.3) +
+  ggpubr::stat_compare_means() +
+  facet_wrap(~cluster, nrow = 1)
+```

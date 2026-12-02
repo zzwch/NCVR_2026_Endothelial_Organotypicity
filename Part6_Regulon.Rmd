@@ -1,0 +1,332 @@
+---
+title: "regulon"
+output: html_document
+date: "2026-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# packages
+```{r}
+library(Seurat)
+library(tidyverse)
+library(magrittr)
+library(convgene)
+
+# visual
+library(patchwork)
+library(pheatmap)
+
+# extend
+#library(scRNAtoolVis)
+```
+
+# global settings
+## aesthetic
+```{r}
+source("global_env.R")
+```
+
+# DARs
+```{r}
+regulons <- readRDS("../../200624-230625_2nd_Nature/220721_results/data/scenic/scenic_500/int/3.1_regulons_forAUCell.Rds")
+print(load(file = "../../200624-230625_2nd_Nature/220721_results/data/scenic/scenic_500/hsa_regulon_specificity.Rdata"))
+
+reg_top10 <- regDarSpec %>% filter(gAUC > 0.01, gBinAct > 0, RSSZ > 1) %>% group_by(cluster) %>% top_n(10, RSS) %>% ungroup() %>% extract(-c(29:33),)
+#dar_reg_top10 <- regDar %>% group_by(cluster) %>% top_n(10, -pvalue) %>% pull(gene)
+
+# 1
+getTF <- function(x, str.g = " \\([0-9]+g\\)", str.e = "_extended"){
+  gsub(str.g, replacement = "", x) %>% 
+    gsub(pattern = str.e, replacement = "")
+}
+```
+
+
+
+## odd ratio
+```{r}
+print(load("../../200624-230625_2nd_Nature/220721_results/data/genesets/geneset.220518.Rdata"))
+
+uni <- sort(unique(unlist(regulons))) # universal genes
+n_uni <- length(uni)                  
+genes_angio <- intersect(geneset$angiocrine, uni)        # focused genes
+n_genes_angio <- length(genes_angio)
+
+genes_metab <- intersect(geneset$metabolism_kegg_hsa, uni)        # focused genes
+n_genes_metab <- length(genes_metab)
+
+fisherDF <- data.frame(
+  angiocrine = sapply(reg_top10$regulon %>% unique, function(x){
+    tars <- regulons[[x]]              # targets
+    tars_genes <- intersect(tars, genes_angio) # focued genes in targets
+    n_tar <- length(tars)
+    n_targenes <- length(tars_genes)
+    fisher_res <- fisher.test(matrix(c(n_uni-n_genes_angio, n_genes_angio,
+                                       n_tar - n_targenes, n_targenes), ncol = 2), alternative = "greater")
+    fisher_res$p.value %>% unname()
+    }),
+  metabolism = sapply(reg_top10$regulon %>% unique, function(x){
+    tars <- regulons[[x]]              # targets
+    tars_genes <- intersect(tars, genes_metab) # focued genes in targets
+    n_tar <- length(tars)
+    n_targenes <- length(tars_genes)
+    fisher_res <- fisher.test(matrix(c(n_uni-n_genes_metab, n_genes_metab,
+                                       n_tar - n_targenes, n_targenes), ncol = 2), alternative = "greater")
+    fisher_res$p.value %>% unname()
+    })
+  ) %>% 
+  # mutate(angiocrine = p.adjust(angiocrine, method = "BH"),
+  #        metabolism = p.adjust(metabolism, method = "BH")) %>%
+  mutate(angiocrine = case_when(
+    angiocrine > 0.05 ~ "ns",
+    angiocrine > 0.01 ~ "*",
+    angiocrine > 0.001 ~ "**",
+    angiocrine > 0.0001 ~ "***",
+    T ~ "****"
+  ),
+         metabolism = case_when(
+    metabolism > 0.05 ~ "ns",
+    metabolism > 0.01 ~ "*",
+    metabolism > 0.001 ~ "**",
+    metabolism > 0.0001 ~ "***",
+    T ~ "****"))
+  
+```
+
+
+## DAR spec AUC average Heatmap - top10
+```{r hsa_regulon_auc_avg_heatmap, fig.width=8, fig.height=10}
+phData <- regsig.10x$group$AUC[reg_top10$regulon, ] %>% t %>% scale %>% t %>% MinMax(-2.5, 2.5)
+pheatmap(mat = phData, fontsize_row = 6, border_color = "grey90", color = colorRampPalette(RColorBrewer::brewer.pal(n = 5, name = "RdGy") %>% rev)(50),
+         annotation_row = cbind(regDegAnno[rownames(fisherDF),], fisherDF),
+         annotation_colors = c(
+           lapply(colnames(regDarAnno), function(x) {c(`0` = "grey90", `1` = color_cluster_hsa[[x]])}) %>% setNames(colnames(regDarAnno)),
+           list(angiocrine = c(ns = "white", "*" = "grey80", "**" = "grey60", "***" = "grey40", "****" = "black"),
+                metabolism = c(ns = "white", "*" = "grey80"))
+           ),
+         cluster_rows = F, cluster_cols = F)
+
+
+```
+
+
+
+# STOP
+```{r}
+stop()
+```
+
+
+# NOT USED BELOW
+
+
+
+
+# network - not used
+```{r}
+# source - regulon
+reg_multiple <- reg_top10$regulon %>% table %>% is_greater_than(1) %>% which() %>% names()
+reg_top10 %>% 
+  mutate(multiple = if_else(regulon %in% reg_multiple, "multiple", cluster)) %>%
+  select(regulon, multiple) %>% unique() %>%
+  set_colnames(value = c("node", "cluster")) %>% as.data.frame() %>%
+  mutate(type = "regulon") -> node_source
+
+# network
+print(load("../../200624-230625_2nd_Nature/220721_results/data/degs/degs_by_cluster.each_species.Rdata"))
+reg_genes <- reg_top10$regulon %>% unique() %>% sapply(function(x) {intersect(regulons[[x]], hsa_degs$gene)})
+names(reg_genes) %>% lapply(function(x) {
+  data.frame(source = x, target = reg_genes[[x]])
+}) %>% bind_rows() -> edge
+
+
+# target - gene
+deg_multiple <- hsa_degs %>% filter(gene %in% unlist(reg_genes)) %>%
+  pull(gene) %>% table %>% is_greater_than(1) %>% which() %>% names()
+print(load("../../200624-230625_2nd_Nature/220721_results/data/genesets/geneset.220518.Rdata"))
+hsa_degs %>% filter(gene %in% unlist(reg_genes)) %>%
+  mutate(multiple = if_else(gene %in% deg_multiple, "multiple", cluster)) %>%
+  select(gene, multiple) %>% unique() %>%
+  set_colnames(value = c("node", "cluster")) %>%
+  mutate(type = "target") %>%
+  mutate(isAngiocrine = node %in% geneset$angiocrine, 
+         isMetabolism = node %in% geneset$metabolism_kegg_hsa,
+         isTF = node %in% geneset$tf_hsa) -> node_target
+
+
+
+# net
+edge %<>% mutate(source_cluster = node_source$cluster[match(source, node_source$node)],
+                 target_cluster = node_target$cluster[match(target, node_target$node)])
+
+# write
+write.csv(edge, quote = F, file = "data/regulon/edge.csv")
+write.csv(node_source, quote = F, file = "data/regulon/node_source.csv")
+write.csv(node_target, quote = F, file = "data/regulon/node_target.csv")
+
+
+```
+
+#
+
+```{r}
+regCellAnnot
+
+```
+
+
+## AC/MB TF regulon
+### functions
+```{r fig.width=13, fig.height=7}
+
+# 2
+pf_TargetEnrichRegulon <- function(regulons, genes, regDarAnno, regDarSpec, degs,
+                                   lims_y = c(0, NA), color_cap = NA, lims_size = c(0, NA),
+                                   return.data = F){
+  uni <- sort(unique(unlist(regulons))) # universal genes
+  genes <- intersect(genes, uni)        # focused genes
+  n_uni <- length(uni)                  
+  n_genes <- length(genes)
+  
+  regDar_Enrich <- lapply(names(regulons), function(reg) {
+    tars <- regulons[[reg]]              # targets
+    tars_genes <- intersect(tars, genes) # focued genes in targets
+    
+    n_tar <- length(tars)
+    n_targenes <- length(tars_genes)
+    
+    fisher_res <- fisher.test(matrix(c(n_uni-n_genes, n_genes,
+                                       n_tar - n_targenes, n_targenes), ncol = 2), alternative = "greater")
+    data.frame(n_universe = n_uni,  # universal
+               n_genes = n_genes,   # focused
+               n_targets = n_tar,   # targets, aka regulon size
+               n_genes_in_targets = n_targenes,  #  focused genes in targets
+               n_targets_in_degs = length(intersect(tars, degs$gene)), # targets & degs
+               n_targenes_in_degs = length(intersect(tars_genes, degs$gene)), # targets & degs & focused
+               fisher.p.value = fisher_res$p.value, 
+               odd.ratio = fisher_res$estimate, 
+               regulon = reg)  %>%
+      mutate(p.adjust = p.adjust(fisher.p.value, method = "BH")) 
+  }) %>% bind_rows() %>% 
+    filter(regulon %in% rownames(regDarAnno)) %>%
+    merge(y = regDarAnno %>% rownames_to_column(var = "regulon"), all = T) 
+  
+  
+  regDar_Enrich %>%
+    pivot_longer(cols = ends_with("EC"), names_to = "cluster", values_to = "isDar") %>%
+    merge(y = regDarSpec %>% 
+            select(regulon, cluster, RSS,RSSZ, significant), # Differentially Activated Regulons
+          all = F) %>%
+    rowwise() %>%
+    mutate(n_targets_in_degs_strict = length(intersect(regulons[[regulon]], 
+                                                degs[degs$cluster == cluster, "gene"])),
+           n_targenes_in_degs_strict = length(intersect(regulons[[regulon]] %>% intersect(genes), 
+                                                degs[degs$cluster == cluster, "gene"]))) %>%
+    mutate(proportion_deg_in_targets_strict = n_targets_in_degs_strict/n_targets,
+           proportion_deg_in_targenes_strict = n_targenes_in_degs_strict/n_targets) %>%
+    mutate(cluster = factor(cluster, levels = names(color_cluster_hsa)))  %>%
+    ungroup() -> ggData
+  
+  if(return.data) return(ggData)
+  
+  if(!is.na(color_cap)) {
+    ggData$proportion_deg_in_targenes_strict[ggData$proportion_deg_in_targenes_strict > color_cap] <- color_cap # cap colors in case of NA being induced
+  }
+  # Plot
+  ggplot(mapping = aes(RSS, -log10(p.adjust)),
+         data = ggData) +
+    geom_point(mapping = aes(size = n_genes_in_targets,
+                             #fill = proportion_angiocrine_degs_in_targets), shape = 21, color = "white"
+                             color = proportion_deg_in_targenes_strict)
+    ) +
+    ggrepel::geom_text_repel(mapping = aes(label = regulon %>% getTF),
+                             size = 3, min.segment.length = 0, color = "darkblue",
+                             data = ggData %>% filter(significant) %>% filter(p.adjust < 0.05)) +
+    ggrepel::geom_text_repel(mapping = aes(label = regulon %>% getTF),
+                             size = 3,min.segment.length = 0, color = "cyan4",
+                             data = ggData %>% 
+                               filter(p.adjust < 0.05) %>%
+                               group_by(cluster) %>% 
+                               top_n(10, -p.adjust) %>%
+                               filter(!significant)) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+    facet_wrap(~cluster, scales = "free_x") +
+    lims(y = lims_y) +
+    scale_size_continuous(range = c(0, 5), limits = lims_size) +
+    scale_color_gradientn(colours = c("grey90", "orange", "red", "brown"),limits = c(0, color_cap))
+}
+```
+
+### plot
+```{r hsa_regulon_enrichment_ac_mb, fig.width=13, fig.height=7}
+# print(load("data/genesets/geneset.220518.Rdata"))
+# print(load("data/degs/degs_by_cluster.each_species.Rdata"))
+
+# angiocrine
+pf_TargetEnrichRegulon(regulons = readRDS("../../200624-230625_2nd_Nature/220721_results/data/scenic/scenic_500/int/3.1_regulons_forAUCell.Rds"), 
+                       genes = geneset$angiocrine,
+                       regDarAnno = regDarAnno, regDarSpec = regDarSpec, degs = hsa_degs,
+                       lims_y = c(0, 15), color_cap = 0.4, lims_size = c(0, 160)) +
+  labs(title = "Core TFs of angiocrines enriched Regulons")
+
+# metabolism
+pf_TargetEnrichRegulon(regulons = readRDS("data/scenic/scenic_500/int/3.1_regulons_forAUCell.Rds"), 
+                       genes = geneset$metabolism_kegg_hsa,
+                       regDarAnno = regDarAnno, regDarSpec = regDarSpec, degs = hsa_degs,
+                       lims_y = c(0, 15), color_cap = 0.4, lims_size = c(0, 160)) +
+  labs(title = "Core TFs of metabolism genes enriched Regulons")
+
+```
+
+## Network to Cytoscape
+```{r eval = F, include=F}
+regDarAC <- pf_TargetEnrichRegulon(regulons = readRDS("../../200624-230625_2nd_Nature/220721_results/data/scenic/scenic_500/int/3.1_regulons_forAUCell.Rds"), 
+                       genes = geneset$angiocrine,
+                       regDarAnno = regDarAnno, regDarSpec = regDarSpec, degs = hsa_degs, return.data = T) %>%
+  cbind(regDarAnno[.$regulon,])
+
+net_top5_regs <- regDarAC %>% filter(fisher.p.value < 0.05) %>% group_by(cluster) %>% top_n(5, -fisher.p.value) %>% pull(regulon)
+regs_top5 <- readRDS("data/scenic/scenic_500/int/3.1_regulons_forAUCell.Rds")[net_top5_regs]
+regs_top5_ac <- regs_top5 %>% lapply(function(x) { intersect(x, geneset$angiocrine) %>% intersect(hsa_degs$gene)})
+
+net_df <- regs_top5_ac %>% names() %>% 
+  sapply(function(x) {
+    if(regs_top5_ac[[x]] %>% length() %>% is_less_than(1)) {
+      return(NULL)
+    } else{
+      data.frame(reg = x,
+                 TF = getTF(x),
+                 tar = regs_top5_ac[[x]])
+      }
+    }) %>% bind_rows()
+
+src_df <- regDarAnno %>% rownames_to_column(var = "node") %>% mutate(type = "source")
+tar_df <- hsa_degs[,c("gene", "cluster")] %>% set_colnames(c("node", "cluster")) %$% table(node, cluster) %>% as.data.frame() %>% pivot_wider(names_from = cluster, values_from = "Freq") %>% mutate(type = "target")
+
+node_df <- rbind(src_df, tar_df) %>%
+  filter(node %in% c(net_df$reg, net_df$tar))
+
+write.csv(net_df, file = "data/scenic/scenic_500/top5reg_acEnrich.net_df.csv", row.names = F, quote = F)
+write.csv(node_df, file = "data/scenic/scenic_500/top5reg_acEnrich.node_df.csv", row.names = F, quote = F)
+
+```
+
+## alluvial
+```{r eval = F, include=F}
+library(ggalluvial)
+
+net_df %>%
+  mutate()
+  arrange(reg, tar) %>%
+  mutate(reg = fct_inorder(reg)) %>%
+  mutate(tar = fct_inorder(tar)) %>%
+  ggplot(mapping = aes(axis1 = reg, axis2 = tar, y = 1)) +
+  geom_alluvium(mapping = aes(fill= TF)) +
+```
+
+
+
+

@@ -1,0 +1,759 @@
+---
+title: "cell_cell_interaction"
+output: html_document
+date: "2026-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# data
+```{r}
+source("global_env.R")
+organs_niche <- c("Brain", "Lung", "Liver", "Kidney", "Spleen")
+ccc_org <- readRDS("data/external/Human_MultiOrgan_CCC100_PCW8-12.Organotypic.CellChat.simplified.RDS")
+
+```
+
+# run cellchat
+```{r}
+library(Seurat)
+library(tidyverse)
+library(magrittr)
+
+library(CellChat)
+
+getCellChat <- function(object){
+  require(CellChat)
+  cellchat <- createCellChat(object, group.by = "celltype")
+  CellChatDB <- CellChatDB.human # use CellChatDB.mouse if running on mouse data
+  showDatabaseCategory(CellChatDB)
+  # use a subset of CellChatDB for cell-cell communication analysis
+  # CellChatDB.use <- subsetDB(CellChatDB, search = "Secreted Signaling") # use Secreted Signaling
+  # use all CellChatDB for cell-cell communication analysis
+  CellChatDB.use <- CellChatDB # simply use the default CellChatDB
+  # set the used database in the object
+  cellchat@DB <- CellChatDB.use
+  # subset the expression data of signaling genes for saving computation cost
+  cellchat %<>% subsetData() # This step is necessary even if using the whole database
+  future::plan("multicore", workers = 10) # do parallel
+  cellchat %<>% identifyOverExpressedGenes()
+  cellchat %<>% identifyOverExpressedInteractions()
+  
+  # project gene expression data onto PPI (Optional: when running it, USER should set `raw.use = FALSE` in the function `computeCommunProb()` in order to use the projected data)
+  cellchat %<>% projectData(PPI.human)
+  cellchat %<>% computeCommunProb()
+  # Filter out the cell-cell communication if there are only few number of cells in certain cell groups
+  cellchat %<>% filterCommunication(min.cells = 10)
+  cellchat %<>% computeCommunProbPathway()
+  cellchat %<>% aggregateNet()
+  
+  # Compute the network centrality scores
+  cellchat <- netAnalysis_computeCentrality(cellchat, slot.name = "netP") # the slot 'netP' means the inferred intercellular communication network of signaling pathways
+  
+  return(cellchat)
+}
+
+
+org_list <- read_rds("Human_MultiOrgan_CCC100_PCW8-12.Organotypic.data_list.RDS")
+obj <- CreateSeuratObject(counts = org_list$counts, meta.data = org_list$meta) %>% NormalizeData()
+
+celltype_tf <- list(
+  Lung = list(
+    from = c("Adventitial fibro", "Alveolar fibro", "ASPN+ chondrocyte", "COL20A1+ Schwann",
+             "CX3CR1+ MΦ", "Cycling definitive erythroblast", "Definitive erythrocyte",
+             "Definitive reticulocyte", "GHRL+ NE precursor", "GHRL+ neuroendocrine",
+             "ILCP", "Interm neuroendocrine", "Intermediate NK", "KCNIP4+ neuron",
+             "luEC", "Mid airway progenitor", "Mid airway SMC 1", "Mid airway SMC 2",
+             "Mid basal", "Mid fibro", "Mid mesothelial", "Mid Schwann", "Mid stalk", "Mid tip",
+             "MUC5AC+ ASCL1+ progenitor", "Myofibro 1", "Pericyte", "Proximal secretory 1",
+             "Proximal secretory 2", "Proximal secretory progenitors", "Pulmonary NE precursor",
+             "Pulmonary neuroendocrine", "SPP1+ MΦ", "Vascular SMC 1", "Vascular SMC 2"),
+    to = c("Fibroblast", "Fibroblast", "Chondrocyte", "Schwann",
+           "Macrophage", "Erythrocyte", "Erythrocyte",
+           "Erythrocyte", "Neuroendocrine", "Neuroendocrine",
+           "ILCP", "Neuroendocrine", "NK", "KCNIP4+ neuron",
+           "luEC", "Proximal epithelial", "Airway SMC", "Airway SMC",
+           "Proximal epithelial", "Fibroblast", "Mesothelial", "Schwann", "Distal epithelial", "Distal epithelial",
+           "Proximal epithelial", "Myofibro", "Pericyte", "Proximal epithelial",
+           "Proximal epithelial", "Proximal epithelial", "Neuroendocrine",
+           "Neuroendocrine", "Macrophage", "Vascular SMC", "Vascular SMC")),
+  Liver = list(
+    # liver
+    from = c("AS_DC", "B1", " T", "CD8+T", "CD8AA", "CMP", "DC1", "DC2", 
+             "DEVELOPING_NEPHRON_I", "DP(P)_T", "EARLY_ERY", "EARLY_MK", 
+             "EOSINOPHIL_BASOPHIL", "FIBROBLAST_IX", "FIBROBLAST_XI", "NA", 
+             "GMP", "HEPATOCYTE_I", "HEPATOCYTE_II", "HEPATOCYTE-LIKE", "HIGH_MITO", 
+             "HSC_MPP", "ILC2", "ILC3", "IMMATURE_B", "LARGE_PRE_B", "LATE_ERY", "LATE_MK", 
+             "LATE_PRO_B", "liEC", "LMPP_MLP", "LOW_QUALITY", "LOW_QUALITY_MACROPHAGE", 
+             "LOW_QUALITY_MID_ERY_(HIGH_RIBO)", "MACROPHAGE_ERY", "MACROPHAGE_IRON_RECYCLING", 
+             "MACROPHAGE_KUPFFER_LIKE", "MACROPHAGE_LYVE1_HIGH", "MACROPHAGE_MHCII_HIGH",
+             "MACROPHAGE_PROLIFERATING", "MAST_CELL", "MATURE_B", "MEMP", "MEP", "MESOTHELIUM",
+             "MID_ERY", "MONOCYTE_I_CXCR4", "MONOCYTE_II_CCR2", "MONOCYTE_III_IL1B", "MOP", 
+             "MUSCLE_SATELLITE", "MYOFIBROBLAST", "NEURON", "NK", "PDC", "PRE_PRO_B", "PRO_B",
+             "PROMONOCYTE", "PROMYELOCYTE", "SMALL_PRE_B", "TREG", "TYPE_1_INNATE_T", 
+             "TYPE_3_INNATE_T", "VSMC_PERICYTE", "VSMC_PERICYTE_I", "VSMC_PERICYTE_III", "YS_ERY",
+             "ENTEROENDOCRINE_I", "FIBROBLAST_VI", "FIBROBLAST_VII", "FIBROBLAST_XVII", "MYELOCYTE", "NEUTROPHIL", "spEC"),
+    to = c("NA", "B1", "CD4+ T", "CD8+ T", 
+           "NA", "CMP", "DC1", "DC2", 
+           "NA", "NA", "Ery", "Mk", 
+           "Eosinophil_basophil", "Fibroblast", "Fibroblast", "Glial", 
+           "GMP", "Hepatocyte", "Hepatocyte", "NA", 
+           "NA", "HSC_MPP", "NA", "ILC3", 
+           "B cell", "B cell", "Ery", "Mk", 
+           "B cell", "liEC", "LMPP_MLP", "NA", 
+           "NA", "NA", "NA", "Macrophage", 
+           "Macrophage", "Macrophage", "Macrophage", "NA", 
+           "Mast cell", "B cell", "MEMP", "MEP", 
+           "Mesothelium", "Ery", "Monocyte", "Monocyte", 
+           "Monocyte", "MoP", "Muscle_satellite", "Myofibroblast", 
+           "Neuron", "NK", "pdc", "B cell", 
+           "B cell", "Monocyte", "Myelocyte", "B cell", 
+           "Treg", "Type_1_innate_T", "Type_3_innate_T", "VSMC_pericyte", 
+           "VSMC_pericyte", "VSMC_pericyte", "Ery", "enteroendocrine_i", 
+           "Fibroblast", "Fibroblast", "Fibroblast", "Myelocyte", 
+           "Neutrophil", "spEC")
+  ),
+  Kidney = list(
+    # kidney
+    from = c("B cell", "Cap mesenchyme", "CD4 T cell", "CD8 T cell", "cDC1", "cDC2",
+             "CNT/PC - proximal UB", "Distal renal vesicle", "Distal S shaped body",
+             "Fibroblast 1", "Fibroblast 2", "Innate like lymphocyte", "kiEC", 
+             "Loop of Henle", "Macrophage 1", "Macrophage 2", "Mast cells", "Medial S shaped body",
+             "Megakaryocyte", "Monocyte", "Myofibroblast 1", "Myofibroblast 2", "Neuron",
+             "Neutrophil", "NK cell", "pDC", "Pelvic epithelium - distal UB",
+             "Podocyte", "Proliferating B cell", "Proliferating cap mesenchyme", 
+             "Proliferating cDC2", "Proliferating distal renal vesicle", 
+             "Proliferating fibroblast", "Proliferating macrophage", "Proliferating monocyte",
+             "Proliferating myofibroblast", "Proliferating NK cell", "Proliferating stroma progenitor",
+             "Proximal renal vesicle", "Proximal S shaped body", 
+             "Proximal tubule", "Proximal UB", "Stroma progenitor"),
+    
+    to = c("B cell", "Cap mesenchyme", "CD4 T cell", "CD8 T cell", "cDC1", "cDC2",
+           "CNT/PC", "Distal renal vesicle", "Distal S shaped body",
+           "Fibroblast", "Fibroblast", "ILC", "kiEC", 
+           "Loop of Henle", "Macrophage", "Macrophage", "Mast cells", "Medial S shaped body",
+           "Megakaryocyte", "Monocyte", "Myofibroblast", "Myofibroblast", "Neuron",
+           "Neutrophil", "NK cell", "pDC", "Pelvic epithelium",
+           "Podocyte", "NA", "NA", 
+           "NA", "NA", 
+           "NA", "NA", "NA",
+           "NA", "NA", "NA",
+           "Proximal renal vesicle", "Proximal S shaped body", 
+           "Proximal tubule", "Proximal UB", "Stroma progenitor")  # remove proliferating
+  ),
+  Spleen = list(
+    # liver
+    from = c("AS_DC", "B1", " T", "CD8+T", "CD8AA", "CMP", "DC1", "DC2", 
+             "DEVELOPING_NEPHRON_I", "DP(P)_T", "EARLY_ERY", "EARLY_MK", 
+             "EOSINOPHIL_BASOPHIL", "FIBROBLAST_IX", "FIBROBLAST_XI", "NA", 
+             "GMP", "HEPATOCYTE_I", "HEPATOCYTE_II", "HEPATOCYTE-LIKE", "HIGH_MITO", 
+             "HSC_MPP", "ILC2", "ILC3", "IMMATURE_B", "LARGE_PRE_B", "LATE_ERY", "LATE_MK", 
+             "LATE_PRO_B", "liEC", "LMPP_MLP", "LOW_QUALITY", "LOW_QUALITY_MACROPHAGE", 
+             "LOW_QUALITY_MID_ERY_(HIGH_RIBO)", "MACROPHAGE_ERY", "MACROPHAGE_IRON_RECYCLING", 
+             "MACROPHAGE_KUPFFER_LIKE", "MACROPHAGE_LYVE1_HIGH", "MACROPHAGE_MHCII_HIGH",
+             "MACROPHAGE_PROLIFERATING", "MAST_CELL", "MATURE_B", "MEMP", "MEP", "MESOTHELIUM",
+             "MID_ERY", "MONOCYTE_I_CXCR4", "MONOCYTE_II_CCR2", "MONOCYTE_III_IL1B", "MOP", 
+             "MUSCLE_SATELLITE", "MYOFIBROBLAST", "NEURON", "NK", "PDC", "PRE_PRO_B", "PRO_B",
+             "PROMONOCYTE", "PROMYELOCYTE", "SMALL_PRE_B", "TREG", "TYPE_1_INNATE_T", 
+             "TYPE_3_INNATE_T", "VSMC_PERICYTE", "VSMC_PERICYTE_I", "VSMC_PERICYTE_III", "YS_ERY",
+             "ENTEROENDOCRINE_I", "FIBROBLAST_VI", "FIBROBLAST_VII", "FIBROBLAST_XVII", "MYELOCYTE", "NEUTROPHIL", "spEC"),
+    to = c("NA", "B1", "CD4+ T cell", "CD8+ T cell", 
+           "NA", "CMP", "DC1", "DC2", 
+           "NA", "NA", "Ery", "Mk", 
+           "Eosinophil_basophil", "Fibroblast", "Fibroblast", "NA", 
+           "GMP", "Hepatocyte", "Hepatocyte", "NA", 
+           "NA", "HSC_MPP", "NA", "ILC3", 
+           "B cell", "B cell", "Ery", "Mk", 
+           "B cell", "liEC", "LMPP_MLP", "NA", 
+           "NA", "NA", "NA", "Macrophage", 
+           "Macrophage", "Macrophage", "Macrophage", "NA", 
+           "Mast cell", "B cell", "MEMP", "MEP", 
+           "Mesothelium", "Ery", "Monocyte", "Monocyte", 
+           "Monocyte", "MoP", "Muscle_satellite", "Myofibroblast", 
+           "Neuron", "NK", "pdc", "B cell", 
+           "B cell", "Monocyte", "Myelocyte", "B cell", 
+           "Treg", "Type_1_innate_T", "Type_3_innate_T", "VSMC_pericyte", 
+           "VSMC_pericyte", "VSMC_pericyte", "Ery", "NA", 
+           "Fibroblast", "Fibroblast", "Fibroblast", "Myelocyte", 
+           "Neutrophil", "spEC")
+  )
+)
+
+# 
+# obj@meta.data %>%
+#   filter(organ == "Kidney") %>%
+#   pull(celltype) %>% table(useNA = "if")
+
+celltype_ec <- c("brEC", "luEC", "liEC","kiEC", "spEC")
+celltype_niche <- c("Brain", "Lung", "Liver", "Kidney", "Spleen")
+obj <- obj[,obj$organ %in% celltype_niche]
+
+for(i in c("Lung", "Liver", "Kidney", "Spleen")){
+  ind <- obj$organ == i
+  obj@meta.data[ind, "celltype"] <- plyr::mapvalues(
+    obj$celltype[ind],
+    from = celltype_tf[[i]][["from"]],
+    to = celltype_tf[[i]][["to"]])
+}
+
+
+obj <- obj[,obj$celltype != "NA"]
+
+
+future::plan("multicore", workers = 10) # do parallel
+# lapply(celltype_ec, function(x) {
+#   message(x)
+#   lapply(celltype_niche, function(y) {
+#     message(y)
+#     obj[, (obj$celltype == x) | ((obj$source != "This study") & (obj$organ == y))] %>% 
+#       getCellChat()
+#   }) %>% set_names(value = celltype_niche) 
+# }) %>% set_names(value = celltype_ec) -> ccc_res
+
+lapply(1:5, function(i) {
+  x <- celltype_ec[i]
+  y <- celltype_niche[i]
+  message(str_c("CellChat: ", x, " and ",y))
+  obj[, (obj$celltype == x) | ((obj$source != "This study") & (obj$organ == y))] %>%
+      getCellChat()
+}) %>% set_names(value = celltype_niche) -> ccc_res
+
+saveRDS(ccc_res, "Human_MultiOrgan_CCC100_PCW8-12.Organotypic.CellChat.simplified.RDS")
+```
+
+
+```{r fig.width=5, fig.height=18}
+ccc_org %>% names %>% lapply(function(x) {
+  cellchat <- ccc_org[[x]]
+  ind <- rownames(cellchat@net$count) %>% str_detect("EC$")
+  rbind(
+    data.frame(count = cellchat@net$count[ind, !ind],
+               weight = cellchat@net$weight[ind, !ind]) %>%       
+      rownames_to_column(var = "celltype") %>% 
+      mutate(direction = "EC_as_sender"),
+    data.frame(count = cellchat@net$count[!ind, ind],
+               weight = cellchat@net$weight[!ind, ind]) %>% 
+      rownames_to_column(var = "celltype") %>% 
+      mutate(direction = "EC_as_receiver")
+    ) %>% mutate(niche = x, ectype = x)
+  }) %>% bind_rows() %>%  
+  #group_by(niche, ectype, direction) %>% # scale interactions in each organ and each direction, separately
+  group_by(niche, ectype) %>% # scale interactions in each organ, separately
+  mutate(weight_scaled = weight %>% scales::rescale_max()) %>%
+  ungroup() %>%
+  mutate(value = if_else(direction == "EC_as_sender", -weight_scaled, weight_scaled)) %>%
+  group_by(niche, ectype) %>% # scale interactions in each organ and each direction, separately
+  arrange(niche, desc(value)) %>%
+  mutate(direction = factor(direction, levels = c("EC_as_sender", "EC_as_receiver"))) %>%
+  mutate(niche = factor(niche, levels = organs_niche))  -> net_data
+
+
+# netP data
+ccc_org %>% names %>% lapply(function(x) {
+  cellchat <- ccc_org[[x]]
+  ind <- rownames(cellchat@net$count) %>% str_detect("EC$")
+
+  rbind(
+    data.frame(cellchat@netP$prob[ind, !ind,]) %>%
+      rownames_to_column(var = "celltype") %>%
+      pivot_longer(cols = !celltype, names_to = "signaling", values_to = "strength") %>%
+      mutate(direction = "outgoing"),
+    data.frame(cellchat@netP$prob[!ind, ind,]) %>%
+      rownames_to_column(var = "celltype") %>%
+      pivot_longer(cols = !celltype, names_to = "signaling", values_to = "strength") %>%
+      mutate(direction = "incoming")
+  ) %>% mutate(organ = x)
+}) %>% bind_rows() %>%
+  #mutate(organ = factor(organ , levels = organs_ccc)) %>%
+  group_by(organ) %>%
+  mutate(strength_scaled = strength %>% scales::rescale_max()) %>%
+  group_by(organ, signaling, direction) %>%
+  mutate(organ_signaling = sum(strength_scaled)) %>% 
+  ungroup() -> netP_data
+
+
+# net_data %>% filter(direction == "EC_as_receiver" & niche == "Spleen") %>% pull(celltype) %>% writeClipboard()
+niche_df <- readxl::read_excel(path = "data/external/niche_celltype_grouping.xlsx")
+net_data %<>% mutate(celltype = niche_df$Display_name[match(celltype, niche_df$Name)] %>% factor(levels = niche_df$Display_name %>% unique %>% rev))
+netP_data %<>% mutate(celltype = niche_df$Display_name[match(celltype, niche_df$Name)] %>% factor(levels = niche_df$Display_name %>% unique %>% rev))
+```
+
+# Dotplot
+```{r fig.width=11, fig.height=7}
+set.seed(123)
+color_niche <- sample(colors() %>% grep(pattern = "gray|grey", value = T, invert = T), length(levels(net_data$celltype)))
+
+net_data %>%
+  #mutate(celltype = factor(celltype, levels = rev(levels(celltype)))) %>%
+  #mutate(direction = factor(direction, levels = c( "EC_as_receiver", "EC_as_sender"))) %>%
+  ggplot() +
+  geom_point(mapping = aes(direction, celltype, color = weight_scaled, size = count)) +
+  facet_wrap(niche ~ ., scales = "free", ncol = 5) + 
+  scale_color_gradientn(colours = RColorBrewer::brewer.pal(11, "Spectral") %>% rev) +
+  theme_bw() + RotatedAxis() + #coord_fixed() +
+  #scale_x_continuous(expand = expansion(c(0,0))) +
+  theme(panel.spacing = unit(3, "pt"))
+```
+
+# lolipop - not used
+
+```{r fig.width=5, fig.height=18}
+# lolipop
+net_data %>%
+  ggplot() +
+  geom_segment(mapping = aes(0, celltype, color = celltype,
+                             xend = value, yend = celltype,),
+               size = 2, show.legend = F) +
+  geom_point(mapping = aes(value, celltype, color = celltype, group = niche, size = count), show.legend = F) +
+  facet_grid(niche ~ direction, scales = "free", space = "free") + 
+  #scale_color_fermenter() +
+  theme_bw() + RotatedAxis() +
+  scale_color_manual(values = color_niche) +
+  #scale_x_continuous(expand = expansion(c(0,0))) +
+  theme(panel.spacing = unit(3, "pt")) 
+
+```
+
+
+# netP plot
+```{r cellchat_organ_signaling, fig.width=8, fig.height=16}
+signaling_organ_top10 <- netP_data %>% 
+  dplyr::select(organ, signaling, direction, organ_signaling) %>% unique() %>%
+  arrange(organ, direction, desc(organ_signaling)) %>%
+  group_by(organ, direction) %>%
+  top_n(10, organ_signaling) %$%
+  str_c(organ, direction, signaling, sep = "::")
+
+netP_data_top10 <- netP_data %>%
+  mutate(org_dir_sig = str_c(organ,  direction, signaling, sep = "::")) %>%
+  filter(org_dir_sig %in% signaling_organ_top10) %>%
+  mutate(org_dir_sig = factor(org_dir_sig, levels = signaling_organ_top10)) %>%
+  arrange(org_dir_sig)
+
+netP_data_top10 %>% 
+  mutate(organ = factor(organ, levels = organs_niche)) %>%
+  mutate(direction = factor(direction, levels = c("outgoing", "incoming"))) %>%
+  ggplot() +
+  geom_tile(mapping = aes(org_dir_sig, celltype, 
+                          fill = strength_scaled)) +
+  #facet_grid( organ~ direction, scales = "free", space = "free", drop = T)  +
+  facet_wrap(organ~direction, scales = "free", ncol = 2)  +
+  scale_fill_gradientn(colours = RColorBrewer::brewer.pal(11, "Spectral") %>% rev) +
+  theme_bw() + RotatedAxis() +
+  scale_x_discrete(expand = expansion(c(0,0))) +
+  scale_y_discrete(expand = expansion(c(0,0))) +
+  labs(x = NULL, y = NULL)
+
+# netP_data_top10 %>% filter(organ == "Spleen" & direction == "outgoing") %>% pull(signaling)  %>% unique() %>% writeClipboard()
+```
+
+# EC to others
+```{r fig.width=6.5, fig.height=8}
+print(load("../../200624-230625_2nd_Nature/220721_results/data/degs/degs_by_cluster.each_species.Rdata"))
+niche_df <- readxl::read_excel(path = "data/external/niche_celltype_grouping.xlsx")
+
+ligands <- CellChatDB.human$interaction$ligand.symbol %>% sapply(function(x) str_split(x, ", ")[[1]], simplify = T) %>% unlist() %>% unique()
+clusters <- c("brEC", "luEC", "liEC", "kiEC", "spEC")
+
+
+
+
+# net weight
+cell_colors <- c(
+  color_cluster[c("brEC", "luEC", "liEC", "kiEC", "spEC")],
+  setNames(c("Hematopoietic" = "black", "Mescenchymal" = "red", "Epithelial" = "orange", "Neural" = "blue")[niche_df$Group_major], 
+                        niche_df$Name))
+
+
+lr_displays <- list(
+  brEC = list(c("Pericyte", "VLMC"), c("Pericyte", "VLMC", "NK")),
+  luEC = list(c("Fibroblast", "Pericyte","Chondrocyte"), c("Schwann", "NK", "ILCP")),
+  liEC = list(c("Fibroblast", "Myofibroblast", "Hepatocyte"), c("CD8+ T", "Type_1_innate_T", "NK")),
+  kiEC = list(c("Fibroblast", "Stroma progenitor", "Myofibroblast"), c("Neutrophil", "CD8 T cell", "NK cell")),
+  spEC = list(c("Fibroblast", "Myofibroblast"), c("CD8+ T cell", "Type_1_innate_T", "NK"))
+)
+
+pdf(file = "plots/angiocrine_cellchat.pdf")
+
+for(i in 1:5) {
+  cellchat <- ccc_org[[organs_niche[i]]]
+  cellchat@data.smooth <- cellchat@data.signaling
+
+  x <- clusters[i]
+  cell_groups <- niche_df$Name %>% unique() %>% intersect(levels(cellchat@idents))
+  
+  x_ligands <- hsa_degs %>% filter(gene %in% ligands) %>% filter(cluster == x) %>% pull(gene)
+  x_lr <- CellChatDB.human$interaction[sapply(CellChatDB.human$interaction$ligand.symbol, function(y) all(str_split(y, ", ")[[1]] %in% x_ligands)),] %>% filter(interaction_name %in% cellchat@LR$LRsig$interaction_name)
+  
+ 
+  cellchat@net$prob[,, x_lr$interaction_name] %>%
+    apply(c(1,2), sum) -> net_weight
+  cell_groups <- names(net_weight[x,cell_groups] %>% sort(decreasing = T))
+  
+
+  
+  # ligand-receptor
+  print(netVisual_bubble(cellchat, pairLR.use = x_lr[, "interaction_name", drop = F], 
+                   sources.use = x, 
+                   targets.use = cell_groups, 
+                   sort.by.target = T,
+                   remove.isolate = FALSE, title.name = organs_niche[i]) + coord_fixed())
+  
+  net_weight[c(x, cell_groups), cell_groups] %>%
+    netVisual_circle(
+      sources.use = x,
+      targets.use = cell_groups,
+      color.use = cell_colors[rownames(.)],
+      layout = as_star(),
+      title.name = organs_niche[i], 
+      weight.scale = T)
+  
+  # for expression
+  in_groups <- lr_displays[[x]][[1]]
+  out_groups <- lr_displays[[x]][[2]]
+  
+  print(x)
+  
+  # print("incoming\n")
+  # for(j in in_groups){
+  #   print(j)
+  #   j_inters <- cellchat@net$prob[j, x,] %>% sort(decreasing = T) %>% extract(1:5) %>% names()
+  #   
+  #   CellChatDB.human$interaction %>% filter(interaction_name %in% j_inters) %>% 
+  #     select(ligand.symbol, receptor.symbol) -> j_symbols
+  #   
+  #   print(j_inters)
+  #   
+  #   print(
+  #   plotGeneExpression(
+  #     cellchat %>% subsetCellChat(idents.use = c(j, x)),
+  #     features = c(j_symbols$ligand.symbol %>% sapply(function(x) str_split(x, ", ")[[1]]) %>% unlist,
+  #                  j_symbols$receptor.symbol  %>% sapply(function(x) str_split(x, ", ")[[1]]) %>% unlist) %>% unique(),
+  #     enriched.only = TRUE, type = "violin")
+  #   )
+  # }
+  
+  # print("outgoing\n")
+  # for(j in out_groups){
+  #   print(j)
+  #   j_inters <- cellchat@net$prob[x, j,] %>% sort(decreasing = T) %>% extract(1:5) %>% names()
+  #   
+  #   CellChatDB.human$interaction %>% filter(interaction_name %in% j_inters) %>% 
+  #     select(ligand.symbol, receptor.symbol) -> j_symbols
+  #   
+  #   print(j_inters)
+  #   print(cellchat@net$prob[x, j, x_lr$interaction_name] %>% sort(decreasing = T) %>% extract(1:5) %>% names())
+  #   
+  #   print(
+  #   plotGeneExpression(
+  #     cellchat %>% subsetCellChat(idents.use = c(x, j)),
+  #     features = c(j_symbols$ligand.symbol %>% sapply(function(x) str_split(x, ", ")[[1]]) %>% unlist,
+  #                  j_symbols$receptor.symbol  %>% sapply(function(x) str_split(x, ", ")[[1]]) %>% unlist) %>% unique(),
+  #     enriched.only = TRUE, type = "violin")
+  #   )
+  #   
+  # }
+  
+
+}
+
+dev.off()
+```
+
+
+```{r fig.width=15, fig.height=4}
+print(load("../../200624-230625_2nd_Nature/220721_results/data/clean.updated.hsa_mnn.Rdata"))
+hsa_mnn %<>% UpdateSeuratObject()
+VlnPlot(hsa_mnn[,hsa_mnn$Cluster %in% clusters], 
+        features = intersect(
+          hsa_degs$gene, c(
+          "HBEGF", "PDGFB", "PGF", "APLN", "CXCL12", "CXCL1", "EDN1", "SEMA3G",
+          "ANXA1", "GAS6", "LAMA4", "LAMB1", "LAMC1", "AGRN", "CDH2", "ESAM", "JAM2",
+          "JAG1", "JAG2",
+          
+          "GDF15", "MDK", "POSTN", "ANXA1", "COL4A1", "COL4A2", "CLEC2B", "JAM3", 
+          "HLA-A", "HLA-B", "HLA-C",
+          
+          "FGF23", "ANGPTL4", "ADM", "COL1A2", "RELN", "THBS1", "HSPG2", "CD46",
+          "CLEC1B", "EFNB1", "JAM1", "F11R", "DLL4",
+          
+          "CCL21", "MDK", "HLA-DRB1", "THY1",
+          
+          "BMP2", "CCL2", "KITL", "COL6A1", "THBS1", "ICAM1", "MADCAM1", "HLA-A", "HLA-B", "HLA-C")) %>% unique(),
+        pt.size = 0, stack = T,fill.by = "ident", cols = color_cluster, flip = F)
+ggsave(filename = "plots/angiocrine_expression.pdf", width = 15, height = 4)
+```
+
+
+# illustrate
+```{r}
+netVisual_circle(net = ccc_org$Lung@net$weight, targets.use = "luEC")
+```
+
+
+# NichNet Ligands and Receptors
+```{r fig.width=20, fig.height=10}
+nnrs <- readRDS(file = "data/external/Human_MultiOrgan_CCC100_PCW8-12.Organotypic.CellChat.simplified.NicheNetR.RDS")
+
+ccc_org %>% names %>% lapply(function(x) {
+  cellchat <- ccc_org[[x]]
+  
+  # for nichenet
+  print(x)
+  nnr <- nnrs[[x]]
+  nnr_ligands <-nnr$data$best_upstream_ligands
+  nnr_receptors <- nnr$data$best_upstream_receptors
+  receiver <- ifelse(x == "Thymus", "unEC", str_sub(x, 1, 2) %>% tolower() %>% str_c("EC"))
+  
+  filter_LR <- CellChatDB.human$interaction %>% 
+    rowwise() %>%
+    filter((intersect(c(ligand, CellChatDB.human$complex[ligand,]), nnr_ligands) %>% length()) & 
+           (intersect(c(receptor, CellChatDB.human$complex[receptor,]), nnr_receptors) %>% length())) %>%
+    ungroup() %>%
+    mutate(ligand = factor(ligand, levels = nnr_ligands)) %>%
+    arrange(desc(ligand))
+  
+  weight_nnr <- apply(cellchat@net$prob[,, intersect(filter_LR$interaction_name, dimnames(cellchat@net$prob)[[3]])], c(1,2), sum)
+  weight_all <- cellchat@net$weight
+  ind <- rownames(cellchat@net$count) %>% str_detect("EC$")
+  rbind(
+    data.frame(weight = weight_all[, ind]) %>% 
+      rownames_to_column(var = "celltype") %>% 
+      mutate(direction = "all") %>% 
+      mutate(niche = x),
+    data.frame(weight = weight_nnr[, ind]) %>% 
+      rownames_to_column(var = "celltype") %>% 
+      mutate(direction = "nichenet") %>% 
+      mutate(niche = x)
+  )}) %>% bind_rows() %>%  
+  group_by(niche, direction) %>% # scale interactions in each organ, separately
+  mutate(weight_scaled = weight %>% scales::rescale_max()) %>%
+  ungroup() %>%
+  mutate(niche = factor(niche, levels = organs_niche))  -> net_data2
+
+niche_df <- readxl::read_excel(path = "data/external/niche_celltype_grouping.xlsx")
+net_data2 %<>% 
+  mutate(Group = if_else(celltype %in% niche_df$Name, 
+                            niche_df$Group_major[match(celltype, niche_df$Name)], 
+                            "EC"),
+         celltype = if_else(celltype %in% niche_df$Name, 
+                            niche_df$Display_name[match(celltype, niche_df$Name)], 
+                            celltype)
+         )
+
+net_data2 %>%
+  pivot_wider(id_cols = c(celltype, niche), names_from = direction, values_from = weight_scaled) %>%
+  ggplot(mapping = aes(all, nichenet, color = celltype)) +
+  geom_point() +
+  ggrepel::geom_text_repel(mapping = aes(label = celltype)) +
+  facet_wrap(~niche) +
+  labs(x = "All interactions", y = "Interactions directing organotypic feature")
+```
+
+
+```{r fig.width=10, fig.height=3}
+net_data2 %>%
+  filter(direction == "nichenet" & weight_scaled > 0) %>%
+  group_by(niche) %>%
+  mutate(Rank = rank(-weight_scaled)) %>%
+  arrange(niche, -weight_scaled) -> ggData
+ggData %>%
+  ggplot(mapping = aes(Rank, weight_scaled, color= Group)) +
+  geom_point() +
+  ggrepel::geom_text_repel(mapping = aes(label = celltype), 
+                           data = ggData %>% top_n(5, weight_scaled), 
+                           min.segment.length = 0.1) +
+  scale_color_manual(values = c(
+    EC = "purple", Epithelial = "orange", Hematopoietic = "black", "Mescenchymal" = "red", Neural = "blue"
+  )) +
+  facet_grid(.~niche,  scales = "free_x") +
+  theme_bw()
+
+ggsave(filename = "plots/nichenetr_cell.pdf", width = 10, height = 3)
+```
+
+# patterns
+```{r}
+cellchat <- ccc_org$Brain
+
+
+path <- sapply(
+  c("Cell-Cell Contact", "ECM-Receptor", "Non-protein Signaling", "Secreted Signaling"),
+  function(x) {
+    CellChatDB.human$interaction %>% 
+      filter(annotation == x) %>% 
+      pull(pathway_name) %>% unique()
+    }, simplify = F, USE.NAMES = T)
+
+netAnalysis_signalingRole_scatter(cellchat)
+netAnalysis_signalingRole_scatter(cellchat, slot.name = "netP", signaling = path$`Cell-Cell Contact`)
+netAnalysis_signalingRole_scatter(cellchat, slot.name = "netP", signaling = path$`Secreted Signaling`)
+netAnalysis_signalingRole_scatter(cellchat, slot.name = "netP", signaling = path$`ECM-Receptor`)
+
+
+cellchat <- netAnalysis_computeCentrality(cellchat, slot.name = "netP") # the slot 'netP' means the inferred intercellular communication network of signaling pathways
+# Visualize the computed centrality scores using heatmap, allowing ready identification of major signaling roles of cell groups
+netAnalysis_signalingRole_network(cellchat, signaling = c("COLLAGEN", "MIF"), width = 15, height = 2.5, font.size = 10)
+netAnalysis_signalingRole_network(cellchat, signaling = c("CD45", "MK", "MIF"), width = 15, height = 2.5, font.size = 10)
+
+netAnalysis_signalingRole_heatmap(cellchat, pattern = "outgoing")
+netAnalysis_signalingRole_heatmap(cellchat, pattern = "incoming")
+```
+
+```{r}
+groupSize <- as.numeric(table(cellchat@idents))
+netVisual_circle(cellchat@net$weight, vertex.weight = groupSize, weight.scale = T, label.edge= F, title.name = "Interaction weights/strength")
+netVisual_heatmap(cellchat, color.heatmap = "Reds", cluster.rows = T, cluster.cols = T, measure = "weight")
+
+mat <- cellchat@net$weight
+par(mfrow = c(3,4), xpd=TRUE)
+for (i in 1:nrow(mat)) {
+  mat2 <- matrix(0, nrow = nrow(mat), ncol = ncol(mat), dimnames = dimnames(mat))
+  mat2[i, ] <- mat[i, ]
+  netVisual_circle(mat2, vertex.weight = groupSize, weight.scale = T, edge.weight.max = max(mat), title.name = rownames(mat)[i])
+}
+```
+
+
+```{r fig.width=10, fig.height=10}
+library(NMF)
+library(ggalluvial)
+
+nPatterns <- 4
+selectK(cellchat, pattern = "outgoing")
+
+cellchat <- ccc_org$Liver
+cellchat <- identifyCommunicationPatterns(cellchat, pattern = "incoming", k = 4, width = 4, height = 15)
+cellchat <- identifyCommunicationPatterns(cellchat, pattern = "outgoing", k = 4, width = 4, height = 15)
+
+netAnalysis_river(cellchat, pattern = "incoming")
+netAnalysis_dot(cellchat, pattern = "incoming")
+netAnalysis_river(cellchat, pattern = "outgoing")
+netAnalysis_dot(cellchat, pattern = "outgoing")
+
+```
+
+
+# NichNet
+```{r fig.width=6, fig.height=5}
+ccc_org <- readRDS("data/external/Human_MultiOrgan_CCC100_PCW8-12.Organotypic.CellChat.simplified.RDS")
+nnrs <- readRDS(file = "data/external/Human_MultiOrgan_CCC100_PCW8-12.Organotypic.CellChat.simplified.NicheNetR.RDS")
+niche_df <- readxl::read_excel(path = "data/external/niche_celltype_grouping.xlsx")
+
+lapply(names(nnrs), function(x) {
+  print(x)
+  nnr <- nnrs[[x]]
+  nnr_ligands <-nnr$data$best_upstream_ligands
+  nnr_receptors <- nnr$data$best_upstream_receptors
+  receiver <- ifelse(x == "Thymus", "unEC", str_sub(x, 1, 2) %>% tolower() %>% str_c("EC"))
+  
+  filter_LR <- CellChatDB.human$interaction %>% 
+    rowwise() %>%
+    filter((intersect(c(ligand, CellChatDB.human$complex[ligand,]), nnr_ligands) %>% length()) & 
+           (intersect(c(receptor, CellChatDB.human$complex[receptor,]), nnr_receptors) %>% length())) %>%
+    ungroup() %>%
+    mutate(ligand = factor(ligand, levels = nnr_ligands)) %>%
+    arrange(desc(ligand))
+  
+  netVisual_bubble(
+    ccc_org[[x]],  remove.isolate = T, targets.use = receiver,
+    sources.use = niche_df$Name %>% unique() %>% c("brEC", "luEC", "liEC", "kiEC", "spEC"), 
+    sort.by.source = T,
+    pairLR.use = filter_LR %>% extract(,1,drop = F)) + 
+    #coord_fixed(1) + 
+    labs(title = x)
+}) %>% setNames(names(nnrs)) -> plots
+```
+
+
+# ligands
+```{r fig.width=7, fig.height=5}
+names(nnrs) %>% lapply(function(x) nnrs[[x]][["plots"]][[4]] + labs(title = x)) %>% wrap_plots(nrow = 1)
+
+```
+
+# ligands-target
+```{r fig.width=20, fig.height=10}
+names(nnrs) %>% lapply(function(x) nnrs[[x]][["plots"]][[2]] + labs(title = x)) %>% wrap_plots(nrow = 2)
+
+names(nnrs) %>% sapply(function(x) nnrs[[x]][["data"]]$active_ligand_target_links_df, simplify = F, USE.NAMES = T) %>% openxlsx2::write_xlsx(file = "data/tables/nichenet.ligand_targets.xlsx")
+
+
+```
+
+# ligand-receptor
+```{r fig.width=20, fig.height=10}
+plots %>% wrap_plots(nrow = 2)
+```
+
+
+# target genes
+```{r fig.width=5, fig.height=5}
+lapply(names(nnrs), function(x) {
+  nnrs[[x]]$data$vis_ligand_target %>% 
+    reshape2::melt() %>% 
+    set_colnames(value = c("ligand", "target", "weight")) %>% 
+    filter(weight > 0) %>%
+    mutate(organ = x)
+}) %>% bind_rows() -> nnrs_lt
+
+# nnrs_lt %>% openxlsx2::write_xlsx(file = "plots/nnrs_ligand_target.xlsx")
+# nnrs_lt %>%
+#   select(ligand) %>% unique() %>%
+#   mutate(type = "ligand") %>% openxlsx2::write_xlsx(file = "plots/nnrs_ligand_target.nodes.xlsx")
+
+library(ggalluvial)
+
+
+nnrs_lt %>% select(organ, ligand) %>% unique() %$% table(ligand) %>% sort(decreasing = T)
+#ligands_plot <- c( "TGFB1", "ANGPTL4", "FN1", "ADM", "FGF7", "TNF", "LAMA4", "IGF2", "VEGFA")
+ligands_plot <- c("ADM", "ANGPTL4", "TGFB1", "IGF2", "FN1", "VEGFA", "LAMA4", "TNF", "FGF7")
+nnrs_lt %>%
+  filter(ligand %in% ligands_plot) %>%
+  group_by(target) %>%
+  mutate(nn = n(), norgan = length(unique(organ))) %>%
+  ungroup() %>%
+  mutate(organ = factor(organ, levels = c("Brain", "Lung", "Liver", "Kidney", "Spleen")),
+         ligand = factor(ligand, levels = ligands_plot)) %>%
+  arrange(organ, norgan, nn) %>%
+  mutate(target = factor(target, levels = .$target %>%unique())) %>%
+  #arrange(target) %>%
+  ggplot(mapping = aes(axis1 = organ, axis2 = target, axis3 = ligand, y = NULL)) + 
+  geom_alluvium(mapping = aes(fill = organ), width = 1/3, decreasing = NA) +
+  geom_stratum(width = 1/3, fill = "white", color = "grey") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum))) +
+  scale_x_discrete(limits = c("organ", "ligand", "target"), expand = c(.05, .05)) +
+  scale_fill_brewer(type = "qual", palette = "Set1") +
+  theme_void()
+
+ggsave(filename = "plots/ligand_target2.pdf", width = 5, height = 5)
+```
+# ligand scoring
+```{r fig.width=15, fig.height=9}
+lapply(names(ccc_org), function(x) {
+obj <- CreateSeuratObject(counts = ccc_org[[x]]@data, meta.data = ccc_org[[x]]@meta) %>% NormalizeData()
+obj@assays$RNA@layers$data <- obj@assays$RNA@layers$counts
+obj %<>% AddModuleScore(features = list(nnrs$Brain$data$best_upstream_ligands), name = "ligand")
+obj@meta.data[,c("celltype", "ligand1")] %>% #%$% tapply(ligand1, celltype, mean) %>% sort(decreasing = T) %>% 
+  group_by(celltype) %>%
+  rstatix::get_summary_stats(type = "mean_se") %>%
+  mutate(x = rank(-mean, ties.method = "random")) %>%
+  mutate(group = niche_df$Group_major[match(celltype, niche_df$Name)]) %>%
+  ggplot(mapping = aes(x, mean, color = group)) +
+  geom_point() +
+  geom_errorbar(mapping = aes(ymin = mean - se, ymax = mean + se), width = 1/3) +
+  ggrepel::geom_text_repel(mapping = aes(label = celltype)) +
+  scale_color_manual(values = c("Hematopoietic" = "black", "Mescenchymal" = "red", 
+                                "Epithelial" = "orange", "Neural" = "blue"), na.value = "purple") +
+  labs(x = "Rank", y = "Score", title = x)
+
+}) -> plots
+
+wrap_plots(plots, nrow = 2)
+
+ggsave(filename = "plots/ligand_scores.pdf", width = 15, height = 9)
+```
+

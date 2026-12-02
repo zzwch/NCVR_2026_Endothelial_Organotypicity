@@ -1,0 +1,1821 @@
+---
+title: "Cross-mammals"
+output: html_document
+date: "2026-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# packages
+```{r}
+library(Seurat)
+library(tidyverse)
+library(magrittr)
+library(convgene)
+
+```
+
+
+# load data 
+```{r}
+print(load("../../200624-230625_2nd_Nature/220721_results/data/clean.updated.hsa_mnn.Rdata"))
+print(load("../../200624-230625_2nd_Nature/220721_results/data/clean.updated.mcc_mnn.Rdata"))
+hsa_mnn$source <- "This study"
+mcc_mnn$source <- "This study"
+
+mmu_mnn <- readRDS("data/clean.mmu_mnn.ext3.seurat.RDS")
+mmu_mnn$Organ %<>% factor(levels = names(color_organ_mmu))
+mmu_mnn$Phase <- plyr::mapvalues(mmu_mnn$Phase, from = c("G1", "S", "G2M"), to = c("G0/G1", "S", "G2/M")) %>% factor(levels = c("G2/M", "S", "G0/G1"))
+
+
+print(load("../../200624-230625_2nd_Nature/220721_results/data/genesets/MGI/HMm_by_HomoloID.Rdata"))
+```
+# Converved DEG
+
+## load data
+```{r}
+print(load("../../200624-230625_2nd_Nature/220721_results/data/degs/degs_by_cluster.each_species.Rdata"))
+print(load("data/degs/mmu_degs_degs2.ext.RData")) # override the old version of mouse degs
+
+```
+
+## conserved degs and venn sets
+```{r}
+# get degs sets
+sapply(c("brEC", "luEC", "liEC", "kiEC", "adEC", "spEC", "aoEC", "arEC", "unEC", "veEC", "lyEC"),
+       function(i) {
+         degs_i_hsa <- hsa_degs %>% filter(cluster == i) %>% pull(gene)
+         degs_i_mcc <- mcc_degs %>% filter(cluster == i) %>% pull(gene_hsa) %>% na.omit()
+         degs_i_mmu <- mmu_degs %>% filter(cluster == i) %>% pull(gene_hsa) %>% na.omit()
+         sets <- list(hsa = degs_i_hsa, 
+                      mcc = degs_i_mcc, 
+                      mmu= degs_i_mmu)
+         if (length(degs_i_mcc) == 0) {
+           sets$mcc <- NULL
+           }
+         if (length(degs_i_mmu) == 0) {
+           sets$mmu <- NULL
+           }
+         
+         return(sets)
+         }, USE.NAMES = T, simplify = F
+       ) -> venn_sets
+
+# get conserved deg table
+sapply(names(venn_sets),
+       function(x) {
+         venn_x <- venn_sets[[x]]
+         rbind(
+         hsa_degs %>% filter(cluster == x) %>%
+           select(!c(brEC:lyEC, starts_with("ac_"))) %>%
+           mutate(gene_hsa = gene, .after = gene) %>% # for rbind
+           mutate(Species = "Human",
+                  HM = gene %in% venn_x$mcc,
+                  Hm = gene %in% venn_x$mmu,
+                  Mm = NA,
+                  HMm = gene %in% intersect(venn_x$mcc, venn_x$mmu), 
+                  Conserved = HM | Hm)
+         ,
+         mcc_degs %>% filter(cluster == x) %>%
+           select(!(brEC:lyEC)) %>%
+           mutate(sp = NA, .after = ac) %>% # for rbind
+           mutate(Species = "Macaque",
+                  HM = gene_hsa %in% venn_x$hsa,
+                  Hm = NA,
+                  Mm = gene_hsa %in% venn_x$mmu,
+                  HMm = gene_hsa %in% intersect(venn_x$hsa, venn_x$mmu), 
+                  Conserved = HM | Mm)
+         ,
+         mmu_degs %>% filter(cluster == x) %>%
+           select(!(brEC:lyEC)) %>%
+           mutate(Species = "Mouse",
+                  HM = NA,
+                  Hm = gene_hsa %in% venn_x$hsa,
+                  Mm = gene_hsa %in% venn_x$mcc,
+                  HMm = gene_hsa %in% intersect(venn_x$hsa, venn_x$mcc), 
+                  Conserved = Hm | Mm)
+         )
+         }, USE.NAMES = T, simplify = F
+       ) %>% bind_rows()-> conserved_degs
+
+
+
+save(venn_sets, conserved_degs, file = "data/degs/conserved_degs.venn_sets.RData")
+writexl::write_xlsx(conserved_degs, "data/tables/conserved_degs.xlsx")
+```
+
+## Associate DEG with Disease by GenCC
+```{r}
+gencc <- readxl::read_xlsx(path = "../../200624-230625_2nd_Nature/220721_results/data/genesets/GenCC/gencc-submissions.xlsx") %>%
+  filter(classification_title %in% c("Definitive", "Strong", "Moderate")) %>%
+  dplyr::select(gene_symbol, disease_title) %>% unique()
+
+conserved_degs %>%
+  mutate(GenCC = vlookup(gencc, .$gene_hsa, keys = "gene_symbol", select = "disease_title", select.collapse = ";", drop = T)) %>%
+  filter(!is.na(GenCC)) %>%
+  filter(Species == "Human") -> degs_disease
+  
+
+save(degs_disease, file = "data/degs/conserved_degs_disease.RData")
+writexl::write_xlsx(degs_disease, "data/tables/conserved_degs_disease.xlsx")
+```
+
+
+
+# object by homology ID, mulitple genes with the same ID will be collapsed by sum
+# gene collapsed by Homology ID
+```{r}
+# 15513 genes
+homo_genes_three <- hmm_len[apply(hmm_len[, 1:3], 1, function(x) all(x[1:3] > 0)),] %>% pull(HomoloSymbol) %>% unname()
+
+# remove some genes due to their missing in mouse 10x data !!!
+homo_genes_rm <- hmm_extended %>% filter(Organism == "mouse") %>% filter(Gene %in% setdiff(.$Gene, rownames(mmu_mnn))) %>% pull(HomoloSymbol) %>% as.character() %>% na.omit()
+homo_genes_three %<>% setdiff(homo_genes_rm)
+# 15470 genes
+
+hmm_used <- hmm_extended %>% filter(HomoloSymbol %in% homo_genes_three)
+
+# unite homo genes
+hmm_hsa <- hmm_used %>% filter(Organism == "human")
+count_hsa <- hsa_mnn@assays$RNA@counts[hmm_hsa$Gene,]
+meta_hsa <- hsa_mnn@meta.data
+
+hmm_mcc <- hmm_used %>% filter(Organism == "macaque")
+count_mcc <- mcc_mnn@assays$RNA@counts[hmm_mcc$Gene,]
+meta_mcc <- mcc_mnn@meta.data
+
+hmm_mmu <- hmm_used %>% filter(Organism == "mouse")
+count_mmu <- mmu_mnn@assays$RNA@counts[hmm_mmu$Gene,]
+meta_mmu <- mmu_mnn@meta.data
+
+rm(hsa_mnn, mcc_mnn, mmu_mnn)
+gc()
+
+count_hsa %<>% apply(2, function(x) {tapply(x, hmm_hsa$HomoloSymbol, sum)}) %>% as.sparse()# sum UMIs 
+count_mcc %<>% apply(2, function(x) {tapply(x, hmm_mcc$HomoloSymbol, sum)}) %>% as.sparse()
+count_mmu %<>% apply(2, function(x) {tapply(x, hmm_mmu$HomoloSymbol, sum)}) %>% as.sparse()
+
+# object
+meta_names <- Reduce(intersect, list(colnames(meta_hsa), colnames(meta_mcc), colnames(meta_mmu)))
+meta_homo <- rbind(meta_hsa[, meta_names],
+                   meta_mcc[, meta_names],
+                   meta_mmu[, meta_names])
+rownames(meta_homo) <- c(paste0(meta_hsa$Species %>% tolower(), "_", rownames(meta_hsa)),
+                         paste0(meta_mcc$Species %>% tolower(), "_", rownames(meta_mcc)),
+                         paste0(meta_mmu$Species %>% tolower(), "_", rownames(meta_mmu)))
+
+count_homo <- cbind(count_hsa, count_mcc[rownames(count_hsa), ], count_mmu[rownames(count_hsa),])
+colnames(count_homo) <- rownames(meta_homo)
+
+rm(count_hsa, count_mcc, count_mmu)
+gc()
+
+#homoid_mnn %>% SplitObject(split.by = "Experiment_merge") %>% extract(setdiff(1:21, 16:17)) %>% SelectIntegrationFeatures() -> homo_hvgs
+#Idents(homoid_mnn) <- "Cluster"; homo_degs <- FindAllMarkers(homoid_mnn, logfc.threshold = log(1.5), only.pos = T, pseudocount.use = 0.1)
+#homo_degs %>% group_by(cluster) %>% top_n(200, wt = -p_val_adj) %>% top_n(200, avg_logFC) %>% pull(gene) -> homo_features
+#meta_homo$Species_Method <- str_c(meta_homo$Species, ":", meta_homo$scRNA_seq)
+homoid_mnn <- CreateSeuratObject(counts = count_homo, meta.data = meta_homo) %>% 
+  SplitObject(split.by = "Experiment_merge") %>% 
+  pp_fastMNN( # 1,2,3,4,5, 1,2,3,5,6,4  #1,2,3,4  # 1,2,3,4
+    batch_by = "Experiment_merge", 
+    scale.factor = 1e4, nfeatures = 2000,
+    #integration_features = homo_hvgs,
+    s.features = cc.genes$s.genes,
+    g2m.features = cc.genes$g2m.genes,
+    cc_cor_th = 0.2,
+    #auto.merge = T,
+    merge.order = list(list(4,3,2,1,5),
+                       list(21,20, 19,18),
+                       list(12, 13, 15), 
+                       list(14),
+                       list(16,17),
+                       list(6, 7, 8, 9, 10, 11)),
+    mnn_d = 50,
+    skip_tsne = T)
+
+# factorize
+homoid_mnn$Organ %<>% factor(levels = c("Brain", "Lung", "Liver","Kidney","Adrenal","Spleen","Aorta", "Thymus", "Limb"))
+homoid_mnn$Cluster %<>% factor(levels = c( "brEC", "luEC", "liEC", "kiEC", "adEC", "spEC", "aoEC", 
+                                         "arEC", "unEC", "veEC", "lyEC"))
+
+
+pl_dimplot(homoid_mnn, group.by = c("Cluster", "Organ"), ncol = 2,
+        cols = c(color_cluster_hsa, color_organ_hsa), subset_by = "Species", subset_groups= c("Human"))
+
+
+pl_dimplot(homoid_mnn, group.by = c("Cluster", "Organ"), ncol = 2,
+        cols = c(color_cluster_hsa, color_organ_hsa), subset_by = "Species", subset_groups= c("Macaque"))
+
+pl_dimplot(homoid_mnn, group.by = c("Cluster", "Organ"), ncol = 2,
+        cols = c(color_cluster_hsa, color_organ_hsa), subset_by = "Species", subset_groups= c("Mouse"))
+
+pl_dimplot(homoid_mnn, group.by = c("Species"), ncol = 1,
+        cols = scanpy_colors$vega_10_scanpy)
+
+save(homoid_mnn, file = "data/clean.homoid_mnn.byHomoloID.Rdata")
+
+```
+
+## Correlation Heatmap
+```{r heatmap_integration, fig.width=8, fig.height=7}
+## MNN space
+homoid_mnn %>% Embeddings(reduction = "mnn") %>% 
+  #extract(,1:50) %>%
+  apply(2, function(x) {tapply(x, fct_cross(homoid_mnn$Cluster, homoid_mnn$Species), mean)}) %>%
+  cosineSim() %>%
+  pheatmap::pheatmap(color = colorRampPalette(RColorBrewer::brewer.pal(5, "RdBu") %>% rev)(51), clustering_method = "ward.D", border_color = NA)
+
+```
+
+# Divergent
+
+## load data
+```{r}
+print(load("data/clean.homoid_mnn.byHomoloID.Rdata"))
+```
+
+## calc
+```{r}
+cluster_evo <- c("brEC", "luEC", "liEC", "kiEC", "spEC", "aoEC")
+homoid_obj <- homoid_mnn[,homoid_mnn$Species %in% c("Human", "Macaque", "Mouse") & 
+                           homoid_mnn$Cluster %in% cluster_evo]
+homoid_obj$Cluster %<>% factor(levels = cluster_evo)
+
+# divergent_data <- lapply(cluster_evo, function(x) {
+#   obj <- homoid_obj[,homoid_obj$Cluster == x]
+#   Idents(obj) <- "Species"
+#   deg <- FindAllMarkers(obj, logfc.threshold = log(20), pseudocount.use = 0.1, only.pos = T)
+#   deg$Cluster <- x
+#   return(deg)
+# }) %>% bind_rows()
+
+lapply(cluster_evo, function(x) {
+  obj <- homoid_obj[,homoid_obj$Cluster == x]
+  Idents(obj) <- "Species"
+  lapply(c("Human", "Macaque", "Mouse"), function(y) {
+    FindAllMarkers(obj[,obj$Species != y], logfc.threshold = log(20), pseudocount.use = 0.1, only.pos = T) %>% 
+      mutate(Species_filter = y) %>% filter(p_val_adj < 0.05)
+    }) %>% bind_rows() %>% 
+    mutate(Cluster = x)
+  }) %>% bind_rows() -> divergent_degs 
+
+
+homoid_obj$group <- fct_cross(homoid_obj$Species, homoid_obj$Cluster)
+Idents(homoid_obj) <- "group"
+homoid_avg_data <- AverageExpression(homoid_obj, return.seurat = T) %>% GetAssayData() %>% 
+  as.data.frame() %>%
+  rownames_to_column(var = "gene") %>%
+  pivot_longer(cols = !gene, names_to = "group", values_to = "Average") %>%
+  cbind(str_split_fixed(.$group, ":", 2) %>% set_colnames(c("Species", "Cluster"))) %>%
+  select(gene, Species, Cluster, Average) %>%
+  pivot_wider(id_cols = c(gene, Cluster), names_from = Species, values_from = Average)
+```
+
+## save
+```{r}
+save(homoid_obj, homoid_avg_data, divergent_degs, file = "data/homoid_divegent_data.RData")
+
+writexl::write_xlsx(divergent_degs, "data/tables/homoid_divegent_degs.xlsx")  
+```
+
+
+# Gene Evolution
+
+## load data
+```{r }
+print(load("data/clean.homoid_mnn.byHomoloID.Rdata"))
+```
+
+## determine whether genes in each cluster are expressed
+```{r }
+cluster_evo <- c("brEC", "luEC", "liEC", "kiEC", "spEC","aoEC")
+
+gene_evolution <- lapply(cluster_evo, function(i) {
+  obj_i <- homoid_mnn[,homoid_mnn$Cluster == i]
+  lapply(c("Human", "Macaque", "Mouse"), function(j){
+    data_ij <- obj_i[,obj_i$Species == j] %>% GetAssayData() %>% as.matrix()
+    
+    det_ij <- rowSums(data_ij > 0)/ncol(data_ij)
+    det_ij_th <- median(det_ij)
+    
+    # nzmedian_ij <- apply(data_ij, 1, function(x) median(x[x>0]))
+    # nzmedian_ij_th <- data_ij %>% as.vector() %>% na_if(0) %>% median(na.rm = T)
+    mean_ij <- rowMeans(data_ij)
+    mean_ij_th <- mean(mean_ij)
+    # 
+    gene_ij <- (det_ij > det_ij_th) & (mean_ij > mean_ij_th)
+    
+    return(data.frame(detection = det_ij,
+                      mean = mean_ij, 
+                      expressed = gene_ij, 
+                      cluster = i, 
+                      species = j) %>%
+             rownames_to_column(var = "gene")
+           )
+    }) %>% bind_rows() 
+  }) %>% bind_rows() %>%
+  mutate(species = factor(species, levels = c("Human", "Macaque", "Mouse")),
+         cluster = factor(cluster, levels = cluster_evo))
+```
+
+## evolution 7 & 4
+```{r }
+HMm_evolution <- gene_evolution %>% 
+  pivot_wider(id_cols = c(gene, cluster), names_from = species, values_from = expressed, values_fn = as.numeric) %>%
+  arrange(gene, cluster) %>%
+  group_by(gene) %>%  
+  mutate(n_organ_H = sum(Human), 
+         n_organ_M = sum(Macaque), 
+         n_organ_m = sum(Mouse)) %>% 
+  ungroup() %>%
+  mutate(Mm = Macaque - Mouse + 2 * Macaque * Mouse,
+         HM = Human - Macaque + 2 * Human * Macaque,
+         Hm = Human - Mouse + 2 * Human * Mouse,
+         HMm = paste0(Human, Macaque, Mouse, sep = "") %>% strtoi(base = 2)) %>%
+  group_by(gene) %>%
+  mutate(
+    evo_Mm = case_when(
+      all(Mm == 0) ~ "Not/lowly expressed", # all is Not/lowly expressed
+      all(Mm == 2 | Mm == 0) ~ "Conserved", # not epxressed or both expressed
+      all(Mm == 0 | Mm == 1) ~ "Gain", # Not/lowly expressed or either expressed
+      all(Mm == 0 | Mm == -1) ~ "Loss", # Not/lowly expressed or either expressed
+      any(Mm == 2) && any(Mm == 1) && all(Mm != -1) ~ "Expansion",
+      any(Mm == 2) && any(Mm == -1) && all(Mm != 1) ~ "Contraction",
+      any(Mm == 2) && any(Mm == -1) && any(Mm == 1) ~ "Expansion & Contraction",
+      # both expressed in one, and either expressed in another
+      any(Mm == 1) && any(Mm == -1) ~ "Switch" # expressed in different type
+      ) %>% factor(levels = c("Conserved",
+                       "Gain",
+                       "Expansion",
+                       "Loss",
+                       "Contraction",
+                       "Switch",
+                       "Expansion & Contraction",
+                       "Not/lowly expressed")),
+    evo_HM = case_when(
+      all(HM == 0) ~ "Not/lowly expressed", # all is Not/lowly expressed
+      all(HM == 2 | HM == 0) ~ "Conserved", # not epxressed or both expressed
+      all(HM == 0 | HM == 1) ~ "Gain", # Not/lowly expressed or either expressed
+      all(HM == 0 | HM == -1) ~ "Loss", # Not/lowly expressed or either expressed
+      any(HM == 2) && any(HM == 1) && all(HM != -1) ~ "Expansion",
+      any(HM == 2) && any(HM == -1) && all(HM != 1) ~ "Contraction",
+      any(HM == 2) && any(HM == -1) && any(HM == 1) ~ "Expansion & Contraction",
+      # both expressed in one, and either expressed in another
+      any(HM == 1) && any(HM == -1) ~ "Switch" # expressed in different type
+      ) %>% factor(levels = c("Conserved",
+                       "Gain",
+                       "Expansion",
+                       "Loss",
+                       "Contraction",
+                       "Switch",
+                       "Expansion & Contraction",
+                       "Not/lowly expressed")),
+    evo_Hm = case_when(
+      all(Hm == 0) ~ "Not/lowly expressed", # all is Not/lowly expressed
+      all(Hm == 2 | Hm == 0) ~ "Conserved", # not epxressed or both expressed
+      all(Hm == 0 | Hm == 1) ~ "Gain", # Not/lowly expressed or either expressed
+      all(Hm == 0 | Hm == -1) ~ "Loss", # Not/lowly expressed or either expressed
+      any(Hm == 2) && any(Hm == 1) && all(Hm != -1) ~ "Expansion",
+      any(Hm == 2) && any(Hm == -1) && all(Hm != 1) ~ "Contraction",
+      any(Hm == 2) && any(Hm == -1) && any(Hm == 1) ~ "Expansion & Contraction",
+      # both expressed in one, and either expressed in another
+      any(Hm == 1) && any(Hm == -1) ~ "Switch" # expressed in different type
+      ) %>% factor(levels = c("Conserved",
+                       "Gain",
+                       "Expansion",
+                       "Loss",
+                       "Contraction",
+                       "Switch",
+                       "Expansion & Contraction",
+                       "Not/lowly expressed"))
+    ) %>%
+  # mutate(
+  #   evo_Mm_major = case_when(
+  #     evo_Mm == "Not/lowly expressed" ~ "Not/lowly expressed",
+  #     evo_Mm == "Conserved" ~ "Type 0 - Conserved",
+  #     evo_Mm %in% c("Gain",  "Loss")  ~  "Type 1 - Gain/Loss",
+  #     evo_Mm %in% c("Expansion", 
+  #                    "Contraction",
+  #                    "Expansion & Contraction") ~ "Type 2 - Expansion/Contraction",
+  #     evo_Mm == "Switch" ~ "Type 3 - Switch"),
+  #   evo_HM_major = case_when(
+  #     evo_HM == "Not/lowly expressed" ~ "Not/lowly expressed",
+  #     evo_HM == "Conserved" ~ "Type 0 - Conserved",
+  #     evo_HM %in% c("Gain",  "Loss")  ~  "Type 1 - Gain/Loss",
+  #     evo_HM %in% c("Expansion", 
+  #                    "Contraction",
+  #                    "Expansion & Contraction") ~ "Type 2 - Expansion/Contraction",
+  #     evo_HM == "Switch" ~ "Type 3 - Switch"),
+  #   evo_Hm_major = case_when(
+  #     evo_Hm == "Not/lowly expressed" ~ "Not/lowly expressed",
+  #     evo_Hm == "Conserved" ~ "Type 0 - Conserved",
+  #     evo_Hm %in% c("Gain",  "Loss")  ~  "Type 1 - Gain/Loss",
+  #     evo_Hm %in% c("Expansion", 
+  #                    "Contraction",
+  #                    "Expansion & Contraction") ~ "Type 2 - Expansion/Contraction",
+  #     evo_Hm == "Switch" ~ "Type 3 - Switch")) %>%
+    mutate(
+    evo_Mm_major = case_when(
+      evo_Mm == "Not/lowly expressed" ~ "Not/lowly expressed",
+      evo_Mm == "Conserved" ~ "Conserved",
+      evo_Mm %in% c("Gain",  "Expansion")  ~ "Addition",
+      evo_Mm %in% c("Loss", "Contraction") ~ "Subtraction",
+      evo_Mm %in% c("Switch", "Expansion & Contraction") ~ "Exchange") %>% 
+      factor(levels = c("Conserved",
+                       "Addition",
+                       "Subtraction",
+                       "Exchange",
+                       "Not/lowly expressed")),
+    evo_HM_major = case_when(
+      evo_HM == "Not/lowly expressed" ~ "Not/lowly expressed",
+      evo_HM == "Conserved" ~ "Conserved",
+      evo_HM %in% c("Gain",  "Expansion")  ~ "Addition",
+      evo_HM %in% c("Loss", "Contraction") ~ "Subtraction",
+      evo_HM %in% c("Switch", "Expansion & Contraction") ~ "Exchange") %>% 
+      factor(levels = c("Conserved",
+                       "Addition",
+                       "Subtraction",
+                       "Exchange",
+                       "Not/lowly expressed")),
+    evo_Hm_major = case_when(
+      evo_Hm == "Not/lowly expressed" ~ "Not/lowly expressed",
+      evo_Hm == "Conserved" ~ "Conserved",
+      evo_Hm %in% c("Gain",  "Expansion")  ~ "Addition",
+      evo_Hm %in% c("Loss", "Contraction") ~ "Subtraction",
+      evo_Hm %in% c("Switch", "Expansion & Contraction") ~ "Exchange")%>% 
+      factor(levels = c("Conserved",
+                       "Addition",
+                       "Subtraction",
+                       "Exchange",
+                       "Not/lowly expressed"))
+    ) %>%
+  ungroup()
+```
+
+## twice evolution
+```{r }
+HMm_evolution %<>%
+  mutate(Evolution = case_when(
+    # mMH Not/lowly expressed
+    evo_Mm == "Not/lowly expressed" & evo_HM == "Not/lowly expressed" ~ "Not/lowly expressed then Not/lowly expressed",
+    # mM Not/lowly expressed
+    evo_Mm == "Not/lowly expressed" & evo_HM %in% c("Gain", "Expansion") ~ "Not/lowly expressed then Addition", # expansion is not valid in fact.
+    # mM addition
+    evo_Mm %in% c("Gain", "Expansion") & evo_HM == "Conserved" ~ "Addition then Conserved",
+    evo_Mm %in% c("Gain", "Expansion") & evo_HM %in% c("Gain", "Expansion") ~ "Addition then Addition",
+    evo_Mm %in% c("Gain", "Expansion") & evo_HM %in% c("Loss", "Contraction") ~ "Addition then Subtraction",
+    evo_Mm %in% c("Gain", "Expansion") & evo_HM %in% c("Switch", "Expansion & Contraction") ~ "Addition then Exchange",
+    # mM conserved
+    evo_Mm == "Conserved" & evo_HM == "Conserved" ~ "Conserved then Conserved",
+    evo_Mm == "Conserved" & evo_HM %in% c("Gain", "Expansion") ~ "Conserved then Addition",
+    evo_Mm == "Conserved" & evo_HM %in% c("Loss", "Contraction") ~ "Conserved then Subtraction",
+    evo_Mm == "Conserved" & evo_HM %in% c("Switch", "Expansion & Contraction") ~ "Conserved then Exchange",
+    # mM subtraction
+    evo_Mm %in% c("Loss", "Contraction") & evo_HM == "Conserved" ~ "Subtraction then Conserved",
+    evo_Mm %in% c("Loss", "Contraction") & evo_HM %in% c("Gain", "Expansion") ~ "Subtraction then Addition",
+    evo_Mm %in% c("Loss", "Contraction") & evo_HM %in% c("Loss", "Contraction") ~ "Subtraction then Subtraction",
+    evo_Mm %in% c("Loss", "Contraction") & evo_HM %in% c("Switch", "Expansion & Contraction") ~ "Subtraction then Exchange",
+    evo_Mm %in% c("Loss", "Contraction") & evo_HM %in% c("Not/lowly expressed") ~ "Subtraction then Not/lowly expressed",
+    # nM exchange
+    evo_Mm %in% c("Switch", "Expansion & Contraction") & evo_HM == "Conserved" ~ "Exchange then Conserved",
+    evo_Mm %in% c("Switch", "Expansion & Contraction") & evo_HM %in% c("Gain", "Expansion") ~ "Exchange then Addition",
+    evo_Mm %in% c("Switch", "Expansion & Contraction") & evo_HM %in% c("Loss", "Contraction") ~ "Exchange then Subtraction",
+    evo_Mm %in% c("Switch", "Expansion & Contraction") & evo_HM %in% c("Switch", "Expansion & Contraction") ~ "Exchange then Exchange"
+    #, TRUE ~ "Other"
+    ) %>% factor(levels = c(
+      # Not/lowly expressed
+      "Not/lowly expressed then Not/lowly expressed",
+      # conserved
+      "Conserved then Conserved",
+      
+      # addition
+      "Not/lowly expressed then Addition",
+      "Conserved then Addition",
+      "Addition then Conserved",
+      "Addition then Addition",
+      
+      # subtraction
+      "Conserved then Subtraction",
+      "Subtraction then Conserved",
+      "Subtraction then Subtraction",
+      "Subtraction then Not/lowly expressed",
+      
+      # temporary
+      "Addition then Subtraction",
+      "Subtraction then Addition",
+
+      "Addition then Exchange",
+      "Conserved then Exchange",
+      "Subtraction then Exchange",
+      "Exchange then Conserved",
+      "Exchange then Addition",
+      "Exchange then Subtraction",
+      "Exchange then Exchange"
+      #,"Other"
+      ))) %>%
+  mutate(Evolution_major = case_when(
+    Evolution == "Not/lowly expressed then Not/lowly expressed" ~ "Not/lowly expressed",
+    Evolution == "Conserved then Conserved" ~ "Conserved",
+    Evolution %in% c("Not/lowly expressed then Addition",
+                      "Conserved then Addition",
+                      "Addition then Conserved",
+                      "Addition then Addition") ~ "Addition",
+    Evolution %in% c("Conserved then Subtraction",
+                    "Subtraction then Conserved",
+                    "Subtraction then Subtraction",
+                    "Subtraction then Not/lowly expressed") ~ "Subtraction",
+    Evolution %in% c("Addition then Subtraction",
+                     "Subtraction then Addition") ~ "Temporary",
+    
+    Evolution %in% c("Addition then Exchange",
+                    "Conserved then Exchange",
+                    "Subtraction then Exchange",
+                    "Exchange then Conserved",
+                    "Exchange then Addition",
+                    "Exchange then Subtraction",
+                    "Exchange then Exchange") ~ "Exchange"
+    ) %>% factor(levels = c(
+      "Conserved",
+      "Addition",
+      "Subtraction",
+      "Temporary",
+      "Exchange"
+    )))
+
+
+table(HMm_evolution$evo_HM_major)/length(cluster_evo)
+table(HMm_evolution$evo_Hm_major)/length(cluster_evo)
+table(HMm_evolution$evo_Mm_major)/length(cluster_evo)
+
+save(gene_evolution, HMm_evolution, file = "data/HMm.gene_evolution.Rdata")
+```
+
+## WRITEXLS 
+```{r eval = F}
+
+print(load("../../200624-230625_2nd_Nature/220721_results/data/genesets/biomaRt/homologous_gene.mcc_mmu_to_hsa.Rdata")) # "gene_mcc2hsa" "gene_mmu2hsa"
+print(load("../../200624-230625_2nd_Nature/220721_results/data/genesets/geneset.220518.Rdata")) # "geneset"        "sublocal"       "angiocrine_sub"
+
+HMm_evolution %<>%
+  mutate(gene_hsa = gene %>% str_replace("[HMm]\\(", "") %>% str_replace("\\)", "")) %>%
+  mutate(tf = gene_hsa %in% geneset$tf_hsa,
+         mb = gene_hsa %in% geneset$metabolism_kegg_hsa,
+         ac = gene_hsa %in% geneset$angiocrine,
+         sp = gene_hsa %in% geneset$sp_hsa,
+         ac_cytokine = gene_hsa %in% geneset$cytokine_growth_genes,
+         ac_ligand = gene_hsa %in% geneset$ligand,
+         ac_ecm = gene_hsa %in% geneset$go_extracellular_matrix
+         )
+ 
+writexl::write_xlsx(
+  list(data = gene_evolution, category = HMm_evolution),
+  "data/tables/HMm.gene_evolution.xlsx")  
+```
+
+## GO - not used
+```{r}
+HMm_evolution %>% distinct(gene, Evolution) %>% filter(Evolution != "Not/lowly expressed in all") %>%
+  clusterProfiler::compareCluster(geneClusters = gene~Evolution, fun = "enrichGO",
+                                  OrgDb = org.Hs.eg.db::org.Hs.eg.db, 
+                                  keyType = "SYMBOL",
+                                  ont = "BP", 
+                                  universe = HMm_evolution$gene %>% unique) %>% 
+  clusterProfiler::simplify() -> evo_go
+
+clusterProfiler::dotplot(evo_go)
+```
+
+
+
+
+
+# Cross-species Integration
+## Load processed data 
+```{r}
+print(load("data/clean.homoid_mnn.byHomoloID.Rdata"))
+
+```
+
+## UMAP
+```{r UMAP_integration}
+get_umap_cr <- function(object){
+  dimspace <- Embeddings(object, reduction = "umap")
+  (dimspace[,1] %>% range() %>% diff())/(dimspace[,2] %>% range() %>% diff())
+}
+
+pf_UMAPPlot <- function(object, group.by, cols, label = F, pt.size = umap.pt.size, 
+                          method = c("custom","orig"), subset_by = NULL, subset_groups = NULL
+                          ){
+  method = match.arg(method)
+  if (method == "orig") {
+    object %>% DimPlot(group.by = group.by, cols = cols, label = label, pt.size = pt.size) + coord_fixed(get_umap_cr(object))
+  }else if(method == "custom"){
+    object %>% pl_dimplot(group.by = group.by, subset_by = subset_by, subset_groups = subset_groups,
+                          cols = cols, pt.size = pt.size)  + coord_fixed(get_umap_cr(object))
+  }
+}
+
+
+## human
+homoid_mnn %>% pf_UMAPPlot(group.by = "Cluster",cols = color_cluster_HMm, method = "custom", subset_by = "Species", subset_groups = c("Human"))
+homoid_mnn %>% pf_UMAPPlot(group.by = "Cluster",cols = color_cluster_mcc, method = "custom", subset_by = "Species", subset_groups = c("Macaque"))
+homoid_mnn %>% pf_UMAPPlot(group.by = "Cluster",cols = color_cluster_mmu, method = "custom", subset_by = "Species", subset_groups = c("Mouse"))
+
+```
+
+## Correlation Heatmap
+```{r heatmap_integration, fig.width=8, fig.height=7}
+## MNN space
+homoid_mnn %>% Embeddings(reduction = "mnn") %>% 
+  apply(2, function(x) {
+    tapply(x, fct_cross(homoid_mnn$Cluster, homoid_mnn$Species), mean)
+  }) %>% t %>% cor() %>% 
+  pheatmap::pheatmap(color = colorRampPalette(RColorBrewer::brewer.pal(5, "RdBu") %>% rev)(51),  clustering_method = "ward.D", border_color = NA)
+
+```
+
+
+# Conserved DEG
+```{r}
+print(load("data/degs/conserved_degs.venn_sets.RData"))
+```
+
+## Venn
+```{r venn_conserved_degs, fig.width=3, fig.height=3}
+library(Vennerable)
+# Venn(list(hsa = levels(hsa_mnn$Cluster), mcc = levels(mcc_mnn$Cluster), mmu= levels(mmu_mnn$Cluster))) -> tmp
+# tmp@IntersectionSets$`111`
+
+for(i in names(venn_sets)){
+   #plot.new()
+   plot(Venn(venn_sets[[i]]))
+   #title(main = i, outer = F)
+}
+```
+
+
+
+## Conservation Degree of feature genes
+```{r barplot_conservation_degree, fig.width=4, fig.height=2.5}
+get_Ochiai_Coefficient <- function(x){
+  n_HM <- intersect(x$hsa, x$mcc) %>% length()
+  n_Hm <- intersect(x$hsa, x$mmu) %>% length()
+  n_Mm <- intersect(x$mcc, x$mmu) %>% length()
+  n_HMm <- intersect(x$hsa, x$mcc) %>% intersect(x$mmu) %>% length()
+  
+  n_H <- x$hsa %>% length()
+  n_M <- x$mcc %>% length()
+  n_m <- x$mmu %>% length()
+  
+  c(HM = n_HM/sqrt(n_H * n_M),
+    Hm = n_Hm/sqrt(n_H * n_m),
+    Mm = n_Mm/sqrt(n_M * n_m),
+    HMm = n_HMm/(n_H * n_M * n_m)^(1/3)
+    )
+}
+
+sapply(venn_sets, get_Ochiai_Coefficient) %>% 
+  as.data.frame() %>% rownames_to_column(var = "homo") %>% 
+  pivot_longer(cols = !homo, names_to = "cluster", values_to = "Ochiai_coefficient") %>%
+  na.omit() %>%
+  mutate(homo = factor(homo, levels = c("HM","Mm", "Hm", "HMm")),
+         cluster = factor(cluster, 
+                          levels = c("arEC", "aoEC", "brEC", "veEC", "lyEC", 
+                                     "kiEC", "luEC", "adEC", "unEC", "liEC", 
+                                     "spEC"))) %>%
+  filter(homo != "Mm") %>% filter(cluster %in% organotypic_clusters) %>%
+  ggplot(mapping = aes(cluster, Ochiai_coefficient)) +
+  geom_bar(mapping = aes(fill = homo), 
+           stat = "identity", 
+           width = 0.75, #color = "black",
+           position = position_dodge(preserve = "single")) +
+  #geom_line(mapping = aes(group = homo, color = homo)) +
+  theme_bw() + RotatedAxis()
+```
+
+
+
+# Divergent genes
+## load data
+```{r}
+print(load("data/homoid_divegent_data.RData"))
+
+```
+
+## scatterplot
+```{r scatter_divergent_genes, fig.width=3.1, fig.height=3.3}
+
+lapply(c("Human", "Macaque", "Mouse") %>% rev, function(x) {
+  lapply(levels(homoid_obj$Cluster %>% droplevels), function(y) {
+    deg <- divergent_degs %>% filter(Species_filter == x & Cluster == y)
+    species <- setdiff(c("Human", "Macaque", "Mouse") %>% rev, x)
+    ggData <- homoid_avg_data %>% filter(Cluster == y) %>%
+      mutate(Divergent = vlookup(deg, x = .$gene, keys = "gene", select = "cluster", drop = T)) %>%
+      mutate(Divergent_topn = vlookup(deg %>% group_by(cluster) %>% top_n(10, -p_val_adj) %>% top_n(10, avg_logFC),
+                                      x = .$gene, keys = "gene", select = "cluster", drop = T))
+    ggplot(data = ggData,
+           mapping = aes_string(species[1], species[2])) +
+    ggrastr::geom_point_rast(mapping = aes(color = Divergent), 
+               show.legend = F, size = 1, #raster.width = 6, raster.height = 6,
+               alpha = 1) +
+    scale_color_manual(values = color_species) +
+    #geom_density2d() +
+    ggrepel::geom_text_repel(data = ggData %>% filter(!is.na(Divergent_topn)),
+                             mapping = aes(label = gene), size = 5) +
+    labs(x = str_glue("Expression in {species[1]},\n log(TPM/10 + 1)"),
+         y = str_glue("Expression in {species[2]},\n log(TPM/10 + 1)"),
+         title = str_glue("{y}\n", 
+         "R = {format(cor(ggData[[species[1]]], ggData[[species[2]]]), digits = 2)}, ",
+         "{nrow(deg)} divergent genes")
+         ) +
+    #coord_fixed(1)+
+    theme_classic() +
+    theme(plot.title = element_text(hjust = 0.5, size = 12))
+    #ggsave(filename = str_c("plots/scatter_",x,"_",y, ".pdf"), width = 3.1, height = 3.3)
+  })
+})
+
+  
+```
+
+## Divergent upset
+```{r upset_divergent_genes, fig.width=5, fig.height=3, eval = T}
+fromList <- function (input) {
+    elements <- unique(unlist(input))
+    data <- unlist(lapply(input, function(x) {
+        x <- as.vector(match(elements, x))
+    }))
+    data[is.na(data)] <- as.integer(0)
+    data[data != 0] <- as.integer(1)
+    data <- data.frame(matrix(data, ncol = length(input), byrow = F))
+    data <- data[which(rowSums(data) != 0), ]
+    names(data) <- names(input)
+    rownames(data) <- elements
+    return(data)
+}
+
+pf_upset_divergent <- function(upsetData, sets.order = c("brEC", "luEC", "liEC", "kiEC", "spEC", "aoEC") %>% rev){
+  upsetData <- upsetData[sets.order]
+  setMetaData <- data.frame(cluster = names(upsetData), major = names(upsetData))
+  UpSetR::upset(
+    fromList(upsetData), 
+    nsets = 6, 
+    nintersects = NA,
+    keep.order = T, sets = names(upsetData), # keep.order is valid after sets being setted.
+    matrix.color = "grey10", 
+    main.bar.color = "black", 
+    sets.bar.color = color_cluster_hsa[names(upsetData)],#[upsetData %>% sapply(length) %>% sort() %>% rev %>% names],
+    att.pos = "top", att.color = "red",
+    #order.by = c("degree","freq"), decreasing = c(F,F),
+    shade.color = "grey100",
+    set_size.show = T, #set_size.scale_max = 82,
+    scale.intersections = "identity",
+    shade.alpha = 0.5,
+    set.metadata = list(
+      data = setMetaData,
+      plots=list(
+        list(type = "matrix_rows", column = "major",colors = color_cluster_hsa[names(upsetData)])
+        )
+      ),
+    mb.ratio = c(0.6, 0.4)
+    )
+
+}
+
+
+
+mammals <- c("Human", "Macaque", "Mouse")
+for(i in mammals){
+  for(j in setdiff(mammals, i)){
+    title <- str_c(j, " up in ", j, ' vs ', setdiff(mammals, c(i,j)), '.pdf')
+    print(title) 
+    #pdf(file = title,width = 5, height = 3, onefile = F)
+    print(
+          divergent_degs %>% 
+      filter(Species_filter == i) %>%
+      filter(cluster == j) %$%
+      df2list(x = gene, f = Cluster) %>%
+      pf_upset_divergent() 
+
+    )
+#    dev.off()
+  }
+}
+```
+
+### WRITEXLS - not run
+```{r eval = F}
+
+print(load("../../200624-230625_2nd_Nature/220721_results/data/genesets/biomaRt/homologous_gene.mcc_mmu_to_hsa.Rdata")) # gene converter
+print(load("../../200624-230625_2nd_Nature/220721_results/data/genesets/geneset.220518.Rdata")) # geneset categories
+print(load("data/degs/conserved_degs.venn_sets.RData"))
+
+lapply(mammals %>% rev, 
+       function(x) {
+         lapply(setdiff(mammals, x), function(y){
+           divergent_degs %>% 
+             filter(Species_filter == x) %>%
+             filter(cluster == y) %$%
+             df2list(x = gene, f = Cluster) %>%
+             fromList() %>%
+             rownames_to_column(var = "gene") %>%
+             mutate(tf = gene %in% geneset$tf_hsa,
+                   mb = gene %in% geneset$metabolism_kegg_hsa,
+                   ac = gene %in% geneset$angiocrine,
+                   sp = gene %in% geneset$sp_hsa,
+                   ac_cytokine = gene %in% geneset$cytokine_growth_genes,
+                   ac_ligand = gene %in% geneset$ligand,
+                   ac_ecm = gene %in% geneset$go_extracellular_matrix
+                   )
+         })
+       }) %>% 
+  unlist(recursive = F) %>% 
+  setNames(str_c(rep(c("former_expressed", "latter_expressed"), 3), " in ",rep(c("hsa_vs_mcc", "hsa_vs_mmu", "mcc_vs_mmu" ), each = 2))) %>%
+  writexl::write_xlsx("data/tables/divergent_upset.6.xlsx")
+```
+
+# Gene Evolution
+
+## load data
+```{r}
+print(load("data/HMm.gene_evolution.Rdata"))  #  "gene_evolution" "HMm_evolution" 
+print(load("data/homoid_divegent_data.RData")) # "homoid_obj"      "homoid_avg_data" "divergent_degs" 
+
+HMm_evolution %>% 
+  mutate(Evolution = factor(Evolution, levels = c("Not/lowly expressed then Not/lowly expressed", "Conserved then Conserved", "Not/lowly expressed then Addition", "Conserved then Addition", "Addition then Conserved", "Addition then Addition", "Conserved then Subtraction", "Subtraction then Conserved", "Subtraction then Not/lowly expressed", "Subtraction then Subtraction", "Addition then Subtraction", "Subtraction then Addition", "Addition then Exchange", "Conserved then Exchange", "Subtraction then Exchange", "Exchange then Conserved", "Exchange then Addition", 
+"Exchange then Subtraction", "Exchange then Exchange"))) %>%
+  arrange(Evolution_major, Evolution, evo_Mm_major, evo_HM_major, evo_Hm_major, -n_organ_H, -n_organ_M, -n_organ_m, HMm) %>%
+  filter(Evolution_major != "Not/lowly expressed") -> evoData
+
+
+
+
+evoData %>% 
+  dplyr::select(gene, Evolution, Evolution_major,  evo_Hm_major, evo_HM_major, evo_Mm_major,cluster, Mouse, Macaque, Human,  evo_Hm, evo_HM, evo_Mm,) %>%
+  pivot_wider(names_from = cluster, values_from = c(Mouse, Macaque, Human)) %>%
+  column_to_rownames("gene") -> evoData_wider 
+
+```
+
+
+
+
+## Representative Gene DotPlot
+```{r dotplot_evolution_representative, fig.width=3, fig.height=3.2}
+pf_evo_dotplot <- function(marker, 
+                           species = c("Human", "Macaque", "Mouse"),
+                           object = homoid_obj, 
+                           homo_evo = HMm_evolution,
+                           dot_colors = c("white", "black")){
+  tileData <- homo_evo %>% filter(gene == marker) %>%
+    select(c("cluster", all_of(species))) %>%
+    pivot_longer(cols = !cluster, names_to = "Species")  %>%
+    mutate(flag = value %>% as.character()) %>%
+    mutate(Species = factor(Species, levels = species %>% rev))
+  
+  object <- object[, object$Species %in% species]
+  dotData <- tapply(GetAssayData(object)[marker,], 
+                    fct_cross(object$Species,
+                              object$Cluster), 
+                    function(x) {
+                      c(mean = ExpMean(x), perc = sum(x>0)/length(x))},
+                    simplify = T) %>% 
+    list2df() %>% t() %>% as.data.frame() %>%
+    rownames_to_column(var = "group") %>%
+    cbind(str_split_fixed(string = .$group, ":", n = 2) %>% set_colnames(c("Species", "Cluster"))) %>%
+    mutate(Cluster = factor(Cluster, levels = object$Cluster %>% levels)) %>%
+    mutate(Species = factor(Species, levels = species %>% rev))
+  
+  ggplot() +
+    geom_tile(mapping = aes(cluster, Species, fill = flag),
+              data = tileData) +
+    scale_fill_manual(values = c(`0` = alpha("white", 0), `1` = alpha("cyan", 0.3))) +
+    geom_point(mapping = aes(Cluster, Species, 
+                             size = perc, color = mean),
+               data = dotData) +
+    scale_color_gradientn(colors = dot_colors, 
+                          limits = c(0, NA)) +
+    scale_size_area(limits = c(0,1)) +
+    labs(title = marker, x = "Cluster", y = "Species") +
+    theme_bw() + RotatedAxis() +
+    theme(plot.title = element_text(hjust = 0.5),
+          legend.position = "bottom", legend.direction = "vertical") +
+    coord_fixed(1)
+}
+```
+
+
+### pattern
+can not be run successfully due to memory errors
+```{r dotplot_evolution_representative_7, fig.width=3, fig.height=3.2, eval = F}
+pdf(file = "evo_7.pdf", width = 3, height = 3.2)
+"PECAM1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # conserved
+"EMCN" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # conserved
+"FOXF2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # conserved
+"GATA4" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # conserved
+"NR2F2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # conserved
+"PODXL" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # conserved
+"PRSS12" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # conserved
+"MFSD2A" %>% pf_evo_dotplot(species = c("Human", "Macaque"))
+
+"FOXQ1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # gain
+"SPINK8" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # gain
+"AFF3" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # gain
+"SPOCK1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # gain
+"HOXA10" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # gain
+
+"TOX3" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # less
+"UCP2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # less
+"VIT" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # less
+"VMO1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # less
+"APLNR" %>% pf_evo_dotplot(species = c("Human", "Macaque"))
+"ALB" %>% pf_evo_dotplot(species = c("Human", "Macaque"))
+"ANGPTL4" %>% pf_evo_dotplot(species = c("Human", "Macaque"))
+
+"MAF" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"PBX1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"OIT3" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"RELN" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"COL5A2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"LYVE1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"CD36" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"RGCC" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"PLVAP" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"LTBP1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"IL33" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"CXCL12" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"ADM" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+"BST2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # expansion
+
+"ACE" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"TSPAN2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"SLC38A1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"IGF2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"EMP3" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"COL1A1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"CYP1B1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"CA4" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"BMPER" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+"APOE" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # contraction
+
+"TUSC3" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Expansion & contraction
+"THSD7A" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Expansion & contraction
+"SYNGR2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Expansion & contraction
+"SPARCL1" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Expansion & contraction
+"SERPINE2" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Expansion & contraction
+"RGS7BP" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Expansion & contraction
+
+"SLC16A9" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Switch
+"POSTN" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Switch
+"NTN4" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Switch
+"IGLON5" %>% pf_evo_dotplot(species = c("Human", "Macaque")) # Switch
+
+dev.off()
+# tmp <- readClipboard()
+# for(i in tmp){
+#   print(i %>% pf_evo_dotplot(species = c("Human", "Macaque")))
+# }
+
+
+
+
+```
+
+
+### two step
+```{r dotplot_evolution_twostep, fig.width=3, fig.height=3.4, eval = F}
+pdf(file = "evo_3_2.pdf", width = 3, height = 3.4)
+"PECAM1" %>% pf_evo_dotplot() # conserved
+"ERG" %>% pf_evo_dotplot() # conserved
+"EMCN" %>% pf_evo_dotplot() # conserved
+"FOXF2" %>% pf_evo_dotplot() # conserved
+"GATA4" %>% pf_evo_dotplot() # conserved
+"NR2F2" %>% pf_evo_dotplot() # conserved
+"PODXL" %>% pf_evo_dotplot() # conserved
+"PRSS12" %>% pf_evo_dotplot() # conserved
+"MFSD2A" %>% pf_evo_dotplot()
+
+"FOXQ1" %>% pf_evo_dotplot() # gain
+"SPINK8" %>% pf_evo_dotplot() # gain
+"RPL26" %>% pf_evo_dotplot() # gain
+"AFF3" %>% pf_evo_dotplot() # gain
+"SPOCK1" %>% pf_evo_dotplot() # gain
+"HOXA10" %>% pf_evo_dotplot() # gain
+"HMGA1" %>% pf_evo_dotplot() # gain
+"DPEP1" %>% pf_evo_dotplot() # gain
+"PRSS12" %>% pf_evo_dotplot() # gain
+"GIMAP7" %>% pf_evo_dotplot() # gain
+"GSN" %>% pf_evo_dotplot() # gain
+"RNASE1" %>% pf_evo_dotplot() # gain
+"DDX39B" %>% pf_evo_dotplot() # gain
+"EMILIN1" %>% pf_evo_dotplot() # gain
+"EMP3" %>% pf_evo_dotplot() # gain
+"CENPA" %>% pf_evo_dotplot() # gain
+"FLI1" %>% pf_evo_dotplot() # gain
+"CLEC1B" %>% pf_evo_dotplot() # gain
+"APOE" %>% pf_evo_dotplot() # gain
+"CRIP1" %>% pf_evo_dotplot() # gain
+"FAM181B" %>% pf_evo_dotplot() # gain
+
+"ACE" %>% pf_evo_dotplot() # gain
+"APOD" %>% pf_evo_dotplot() # gain
+"AHRR" %>% pf_evo_dotplot() # gain
+"FOXQ1" %>% pf_evo_dotplot() # gain
+"VWA1" %>% pf_evo_dotplot() # gain
+"NKX2-3" %>% pf_evo_dotplot() # gain
+
+"TOX3" %>% pf_evo_dotplot() # less
+"UCP2" %>% pf_evo_dotplot() # less
+"VIT" %>% pf_evo_dotplot() # less
+"VMO1" %>% pf_evo_dotplot() # less
+"APLNR" %>% pf_evo_dotplot()
+"ALB" %>% pf_evo_dotplot()
+"ANGPTL4" %>% pf_evo_dotplot()
+
+"MAF" %>% pf_evo_dotplot() # expansion
+"PBX1" %>% pf_evo_dotplot() # expansion
+"OIT3" %>% pf_evo_dotplot() # expansion
+"RELN" %>% pf_evo_dotplot() # expansion
+"COL5A2" %>% pf_evo_dotplot() # expansion
+"LYVE1" %>% pf_evo_dotplot() # expansion
+"CD36" %>% pf_evo_dotplot() # expansion
+"RGCC" %>% pf_evo_dotplot() # expansion
+"PLVAP" %>% pf_evo_dotplot() # expansion
+"LTBP1" %>% pf_evo_dotplot() # expansion
+"IL33" %>% pf_evo_dotplot() # expansion
+"CXCL12" %>% pf_evo_dotplot() # expansion
+"ADM" %>% pf_evo_dotplot() # expansion
+"BST2" %>% pf_evo_dotplot() # expansion
+
+"ACE" %>% pf_evo_dotplot() # contraction
+"TSPAN2" %>% pf_evo_dotplot() # contraction
+"SLC38A1" %>% pf_evo_dotplot() # contraction
+"IGF2" %>% pf_evo_dotplot() # contraction
+"EMP3" %>% pf_evo_dotplot() # contraction
+"COL1A1" %>% pf_evo_dotplot() # contraction
+"CYP1B1" %>% pf_evo_dotplot() # contraction
+"CA4" %>% pf_evo_dotplot() # contraction
+"BMPER" %>% pf_evo_dotplot() # contraction
+"APOE" %>% pf_evo_dotplot() # contraction
+
+"TUSC3" %>% pf_evo_dotplot() # Expansion & contraction
+"THSD7A" %>% pf_evo_dotplot() # Expansion & contraction
+"SYNGR2" %>% pf_evo_dotplot() # Expansion & contraction
+"SPARCL1" %>% pf_evo_dotplot() # Expansion & contraction
+"SERPINE2" %>% pf_evo_dotplot() # Expansion & contraction
+"RGS7BP" %>% pf_evo_dotplot() # Expansion & contraction
+
+"SLC16A9" %>% pf_evo_dotplot() # Switch
+"POSTN" %>% pf_evo_dotplot() # Switch
+"NTN4" %>% pf_evo_dotplot() # Switch
+"IGLON5" %>% pf_evo_dotplot() # Switch
+
+"PECAM1" %>% pf_evo_dotplot() # Conserved
+"DPEP1" %>% pf_evo_dotplot() # Conserved
+"MFSD2A" %>% pf_evo_dotplot() # Conserved
+"ACE" %>% pf_evo_dotplot() # Contraction
+"VEGFA" %>% pf_evo_dotplot() # Expansion
+"LYVE1" %>% pf_evo_dotplot() # Expansion
+"MECOM" %>% pf_evo_dotplot() # Expansion
+"PIEZO2" %>% pf_evo_dotplot() # Expansion & Contraction
+"ANGPT2" %>% pf_evo_dotplot() # Gain
+"LEPR" %>% pf_evo_dotplot() # Gain
+"PF4" %>% pf_evo_dotplot() # Loss
+"ACKR4" %>% pf_evo_dotplot() # Loss
+"PTN" %>% pf_evo_dotplot() # Switch
+"SLC16A9" %>% pf_evo_dotplot() # Switch
+
+
+
+"ANGPTL4" %>% pf_evo_dotplot()
+"SULF1" %>% pf_evo_dotplot()
+
+dev.off()
+
+```
+
+```{r dotplot_evo_twostep_conserved_then_conserved, fig.width=3, fig.height=3.4, eval = F}
+pdf(file = "./plots/evo_3_ctc.pdf", width = 3, height = 3.4)
+"FN1" %>% pf_evo_dotplot() # conserved
+"PCDH12" %>% pf_evo_dotplot() # conserved
+"SERPINE1" %>% pf_evo_dotplot() # conserved
+"SLC35F2" %>% pf_evo_dotplot() # conserved
+"SLC8A1" %>% pf_evo_dotplot() # conserved
+"SNX18" %>% pf_evo_dotplot() # conserved
+"SYNPO" %>% pf_evo_dotplot() # conserved
+"TANC2" %>% pf_evo_dotplot()
+"TDRP" %>% pf_evo_dotplot() # gain
+"CYYR1" %>% pf_evo_dotplot() # gain
+"ELK4" %>% pf_evo_dotplot() # gain
+"GGCT" %>% pf_evo_dotplot() # gain
+"GNA12" %>% pf_evo_dotplot() # gain
+"ISG15" %>% pf_evo_dotplot() # gain
+"MAP3K13" %>% pf_evo_dotplot() # gain
+"REPIN1" %>% pf_evo_dotplot() # gain
+"RPL26" %>% pf_evo_dotplot() # gain
+"UBE2E1" %>% pf_evo_dotplot() # gain
+"SLC44A1" %>% pf_evo_dotplot() # gain
+
+
+dev.off()
+```
+
+
+```{r dotplot_evo_twostep_conserved_then_addition, fig.width=3, fig.height=3.4, eval = F}
+pdf(file = "./plots/evo_3_cta.pdf", width = 3, height = 3.4)
+"FN1" %>% pf_evo_dotplot() # conserved
+"PCDH12" %>% pf_evo_dotplot() # conserved
+"SERPINE1" %>% pf_evo_dotplot() # conserved
+"SLC35F2" %>% pf_evo_dotplot() # conserved
+"SLC8A1" %>% pf_evo_dotplot() # conserved
+"SNX18" %>% pf_evo_dotplot() # conserved
+"SYNPO" %>% pf_evo_dotplot() # conserved
+"TANC2" %>% pf_evo_dotplot()
+"TDRP" %>% pf_evo_dotplot() # gain
+"CYYR1" %>% pf_evo_dotplot() # gain
+"ELK4" %>% pf_evo_dotplot() # gain
+"GGCT" %>% pf_evo_dotplot() # gain
+"GNA12" %>% pf_evo_dotplot() # gain
+"ISG15" %>% pf_evo_dotplot() # gain
+"MAP3K13" %>% pf_evo_dotplot() # gain
+"REPIN1" %>% pf_evo_dotplot() # gain
+"RPL26" %>% pf_evo_dotplot() # gain
+"UBE2E1" %>% pf_evo_dotplot() # gain
+"SLC44A1" %>% pf_evo_dotplot() # gain
+
+
+dev.off()
+```
+
+#### atc
+
+```{r dotplot_evo_twostep_atc, fig.width=3, fig.height=3.4, eval = F}
+pdf(file = "./plots/evo_3_atc.pdf", width = 3, height = 3.4)
+
+"ABLIM3" %>% pf_evo_dotplot() # conserved
+"ADI1" %>% pf_evo_dotplot() # conserved
+"ALCAM" %>% pf_evo_dotplot() # conserved
+"ALKBH7" %>% pf_evo_dotplot() # conserved
+"ANKRD12" %>% pf_evo_dotplot() # conserved
+"BCL7C" %>% pf_evo_dotplot() # conserved
+"BTBD7" %>% pf_evo_dotplot() # conserved
+"BTG3" %>% pf_evo_dotplot()
+"C6orf62" %>% pf_evo_dotplot() # gain
+
+"CAP1" %>% pf_evo_dotplot() # conserved
+"CD46" %>% pf_evo_dotplot() # conserved
+"CD59" %>% pf_evo_dotplot() # conserved
+"CLEC3B" %>% pf_evo_dotplot()
+"COL6A2" %>% pf_evo_dotplot() # gain
+
+"GTF3A" %>% pf_evo_dotplot() # conserved
+"HMGA1" %>% pf_evo_dotplot()
+"HOPX" %>% pf_evo_dotplot() # gain
+"ID4" %>% pf_evo_dotplot() # gain
+"MAFG" %>% pf_evo_dotplot() # gain
+"MAX" %>% pf_evo_dotplot() # gain
+"MEIS2" %>% pf_evo_dotplot() # gain
+"NR5A2" %>% pf_evo_dotplot() # gain
+"PBX2" %>% pf_evo_dotplot() # gain
+"REL" %>% pf_evo_dotplot() # gain
+"RFXANK" %>% pf_evo_dotplot() # gain
+"SMARCA1" %>% pf_evo_dotplot() # gain
+"TCF15" %>% pf_evo_dotplot() # gain
+"ZIC2" %>% pf_evo_dotplot() # gain
+"ZKSCAN1" %>% pf_evo_dotplot() # gain
+"ZNF609" %>% pf_evo_dotplot() # gain
+"ZSCAN18" %>% pf_evo_dotplot() # gain
+
+"NGRN" %>% pf_evo_dotplot() # gain
+"DPEP1" %>% pf_evo_dotplot() # gain
+"PRSS12" %>% pf_evo_dotplot() # gain
+"ABLIM3" %>% pf_evo_dotplot() # gain
+"MATN3" %>% pf_evo_dotplot() # gain
+
+dev.off()
+```
+
+#### ata
+```{r dotplot_evo_twostep_ata, fig.width=3, fig.height=3.4, eval = F}
+pdf(file = "./plots/evo_3_ata.pdf", width = 3, height = 3.4)
+
+"CREB5" %>% pf_evo_dotplot() # conserved
+"C2CD4B" %>% pf_evo_dotplot() # conserved
+"CCDC68" %>% pf_evo_dotplot() # conserved
+"CD52" %>% pf_evo_dotplot() # conserved
+"COL6A1" %>% pf_evo_dotplot() # conserved
+"DOCK4" %>% pf_evo_dotplot() # conserved
+"FEZ1" %>% pf_evo_dotplot() # conserved
+"GIMAP7" %>% pf_evo_dotplot() # conserved
+"GSN" %>% pf_evo_dotplot() # conserved
+"HEG1" %>% pf_evo_dotplot()
+"IP6K2" %>% pf_evo_dotplot() # gain
+"ISOC2" %>% pf_evo_dotplot() # conserved
+"LTBP1" %>% pf_evo_dotplot()
+"MGST2" %>% pf_evo_dotplot() # gain
+"RNASE1" %>% pf_evo_dotplot() # gain
+"TIAM1" %>% pf_evo_dotplot() # conserved
+
+"TGM2" %>% pf_evo_dotplot()
+"SYMPK" %>% pf_evo_dotplot() # gain
+
+
+"RUNX1T1" %>% pf_evo_dotplot() # gain
+"S100A6" %>% pf_evo_dotplot() # gain
+
+
+dev.off()
+```
+
+#### cts
+```{r dotplot_evo_twostep_cts, fig.width=3, fig.height=3.4, eval = F}
+
+
+"GLMP" %>% pf_evo_dotplot() # conserved
+"ZNF121" %>% pf_evo_dotplot() # conserved
+"ZNF608" %>% pf_evo_dotplot() # conserved
+"AAMDC" %>% pf_evo_dotplot() # conserved
+"AFAP1L1" %>% pf_evo_dotplot() # conserved
+"AGPAT5" %>% pf_evo_dotplot() # conserved
+"AKR7A2" %>% pf_evo_dotplot() # conserved
+"AMOTL2" %>% pf_evo_dotplot() # conserved
+"ATG101" %>% pf_evo_dotplot() # conserved
+"ATP6V0D1" %>% pf_evo_dotplot()
+"BCL7B" %>% pf_evo_dotplot() # gain
+"BMP4" %>% pf_evo_dotplot() # conserved
+"BOLA3" %>% pf_evo_dotplot()
+"C17orf49" %>% pf_evo_dotplot() # gain
+"C8orf33" %>% pf_evo_dotplot() # gain
+"CASP6" %>% pf_evo_dotplot() # conserved
+
+"CERS5" %>% pf_evo_dotplot()
+"CHCHD3" %>% pf_evo_dotplot() # gain
+"CHMP6" %>% pf_evo_dotplot() # gain
+"CIAPIN1" %>% pf_evo_dotplot() # gain
+"CS" %>% pf_evo_dotplot()
+"CSNK1E" %>% pf_evo_dotplot() # gain
+"CSNK2A3" %>% pf_evo_dotplot() # gain
+"CSRP2" %>% pf_evo_dotplot() # gain
+
+
+"DCTPP1" %>% pf_evo_dotplot()
+"DCUN1D5" %>% pf_evo_dotplot() # gain
+"DDRGK1" %>% pf_evo_dotplot() # gain
+"DDX39B" %>% pf_evo_dotplot() # gain
+"DNLZ" %>% pf_evo_dotplot()
+"DRG1" %>% pf_evo_dotplot() # gain
+"DRG2" %>% pf_evo_dotplot() # gain
+"DST" %>% pf_evo_dotplot() # gain
+
+
+"EGLN2" %>% pf_evo_dotplot()
+"EIF4A1" %>% pf_evo_dotplot() # gain
+"EMC6" %>% pf_evo_dotplot() # gain
+"EMILIN1" %>% pf_evo_dotplot() # gain
+"EMP3" %>% pf_evo_dotplot()
+"ERI3" %>% pf_evo_dotplot() # gain
+"EXOSC7" %>% pf_evo_dotplot() # gain
+"EXT2" %>% pf_evo_dotplot() # gain
+
+"GINM1" %>% pf_evo_dotplot()
+"GLYR1" %>% pf_evo_dotplot() # gain
+"EMC6" %>% pf_evo_dotplot() # gain
+"EMILIN1" %>% pf_evo_dotplot() # gain
+"EMP3" %>% pf_evo_dotplot()
+"ERI3" %>% pf_evo_dotplot() # gain
+"EXOSC7" %>% pf_evo_dotplot() # gain
+"EXT2" %>% pf_evo_dotplot() # gain
+pdf(file = "./plots/evo_3_cts.pdf", width = 3, height = 3.4)
+"DDX39B" %>% pf_evo_dotplot() # gain
+"EMILIN1" %>% pf_evo_dotplot() # gain
+"EMP3" %>% pf_evo_dotplot() # gain
+dev.off()
+```
+
+#### stcs
+```{r dotplot_evo_twostep_stcs, fig.width=3, fig.height=3.4, eval = F}
+"CENPA" %>% pf_evo_dotplot() # conserved
+"FLI1" %>% pf_evo_dotplot() # conserved
+"IRF8" %>% pf_evo_dotplot() # conserved
+"ISL1" %>% pf_evo_dotplot() # conserved
+"LITAF" %>% pf_evo_dotplot() # conserved
+"PKNOX2" %>% pf_evo_dotplot() # conserved
+"TCF19" %>% pf_evo_dotplot() # conserved
+
+"TFEC" %>% pf_evo_dotplot() # conserved
+"TOX" %>% pf_evo_dotplot() # conserved
+"ZKSCAN3" %>% pf_evo_dotplot()
+
+"ZNF560" %>% pf_evo_dotplot() # gain
+"APOLD1" %>% pf_evo_dotplot() # conserved
+"AQP11" %>% pf_evo_dotplot()
+"ARMCX4" %>% pf_evo_dotplot() # gain
+"ART4" %>% pf_evo_dotplot() # gain
+"BMPR1A" %>% pf_evo_dotplot() # conserved
+
+"CD200" %>% pf_evo_dotplot()
+"CD37" %>% pf_evo_dotplot() # gain
+"CD38" %>% pf_evo_dotplot() # gain
+"CD44" %>% pf_evo_dotplot() # gain
+"CD84" %>% pf_evo_dotplot()
+"CDH2" %>% pf_evo_dotplot() # gain
+"CLEC1B" %>% pf_evo_dotplot() # gain
+"CLEC4G" %>% pf_evo_dotplot() # gain
+
+
+"COTL1" %>% pf_evo_dotplot()
+"CR1" %>% pf_evo_dotplot() # gain
+"CR1L" %>% pf_evo_dotplot() # gain
+"CTSW" %>% pf_evo_dotplot() # gain
+"CTXN1" %>% pf_evo_dotplot()
+"CXCL10" %>% pf_evo_dotplot() # gain
+"CXCL16" %>% pf_evo_dotplot() # gain
+"IL1A" %>% pf_evo_dotplot() # gain
+
+
+"IL2RG" %>% pf_evo_dotplot()
+"LAT" %>% pf_evo_dotplot() # gain
+"LCP1" %>% pf_evo_dotplot() # gain
+"LGALS13" %>% pf_evo_dotplot() # gain
+"LGALS14" %>% pf_evo_dotplot()
+"MEST" %>% pf_evo_dotplot() # gain
+"NEURL3" %>% pf_evo_dotplot() # gain
+"UNC5C" %>% pf_evo_dotplot() # gain
+
+"VCAM1" %>% pf_evo_dotplot()
+
+pdf(file = "./plots/evo_3_stcs.pdf", width = 3, height = 3.4)
+"CENPA" %>% pf_evo_dotplot() # gain
+"FLI1" %>% pf_evo_dotplot() # gain
+"CLEC1B" %>% pf_evo_dotplot() # gain
+dev.off()
+```
+
+
+#### sts
+```{r dotplot_evo_twostep_sts, fig.width=3, fig.height=3.4, eval = F}
+"LYAR" %>% pf_evo_dotplot() # conserved
+"MYC" %>% pf_evo_dotplot() # conserved
+"PLAGL1" %>% pf_evo_dotplot() # conserved
+
+"APOE" %>% pf_evo_dotplot() # conserved
+"BLVRA" %>% pf_evo_dotplot() # conserved
+"CRIP1" %>% pf_evo_dotplot() # conserved
+"MCM6" %>% pf_evo_dotplot() # conserved
+
+"PDLIM1" %>% pf_evo_dotplot() # conserved
+
+
+pdf(file = "./plots/evo_3_sts.pdf", width = 3, height = 3.4)
+"APOE" %>% pf_evo_dotplot() # gain
+"CRIP1" %>% pf_evo_dotplot() # gain
+"FAM181B" %>% pf_evo_dotplot() # gain
+dev.off()
+```
+
+#### ats
+```{r dotplot_evo_twostep_ats, fig.width=3, fig.height=3.4, eval = F}
+"AHRR" %>% pf_evo_dotplot() # conserved
+"NR4A2" %>% pf_evo_dotplot() # conserved
+"PRRX2" %>% pf_evo_dotplot() # conserved
+
+"THRA" %>% pf_evo_dotplot() # conserved
+"THYN1" %>% pf_evo_dotplot() # conserved
+"ZFP30" %>% pf_evo_dotplot() # conserved
+"SPINT2" %>% pf_evo_dotplot() # conserved
+
+"ATP2A3" %>% pf_evo_dotplot() # conserved
+"CCPG1" %>% pf_evo_dotplot() # conserved
+"CFAP36" %>% pf_evo_dotplot() # conserved
+"ACE" %>% pf_evo_dotplot() # conserved
+"BMPER" %>% pf_evo_dotplot() # conserved
+"CA4" %>% pf_evo_dotplot() # conserved
+"GPRC5B" %>% pf_evo_dotplot() # conserved
+"HTRA1" %>% pf_evo_dotplot() # conserved
+"JAG2" %>% pf_evo_dotplot() # conserved
+"METTL21A" %>% pf_evo_dotplot() # conserved
+"MEX3D" %>% pf_evo_dotplot() # conserved
+"NSG1" %>% pf_evo_dotplot() # conserved
+"NR4A2" %>% pf_evo_dotplot() # conserved
+"SURF6" %>% pf_evo_dotplot() # conserved
+"SULT1E1" %>% pf_evo_dotplot() # conserved
+"SPOCK2" %>% pf_evo_dotplot() # conserved
+
+
+"TSPAN2" %>% pf_evo_dotplot() # conserved
+"RNASE4" %>% pf_evo_dotplot() # conserved
+"DNAJC25" %>% pf_evo_dotplot() # conserved
+"APOD" %>% pf_evo_dotplot() # conserved
+
+pdf(file = "./plots/evo_3_ats.pdf", width = 3, height = 3.4)
+"AHRR" %>% pf_evo_dotplot() # gain
+"ACE" %>% pf_evo_dotplot() # gain
+"APOD" %>% pf_evo_dotplot() # gain
+dev.off()
+```
+
+#### sta
+```{r dotplot_evo_twostep_sta, fig.width=3, fig.height=3.4, eval = F}
+"CASZ1" %>% pf_evo_dotplot() # conserved
+"CEBPD" %>% pf_evo_dotplot() # conserved
+
+"RGCC" %>% pf_evo_dotplot() # conserved
+"FXYD5" %>% pf_evo_dotplot() # conserved
+"BTBD3" %>% pf_evo_dotplot() # conserved
+
+"EBF1" %>% pf_evo_dotplot() # conserved
+"MAF" %>% pf_evo_dotplot() # conserved
+
+"LTBP3" %>% pf_evo_dotplot() # conserved
+"MRC1" %>% pf_evo_dotplot() # conserved
+"VWA1" %>% pf_evo_dotplot() # conserved
+
+
+"NKX2-3" %>% pf_evo_dotplot() # conserved
+"OIT3" %>% pf_evo_dotplot() # conserved
+"PTGIS" %>% pf_evo_dotplot() # conserved
+
+
+pdf(file = "./plots/evo_3_sta.pdf", width = 3, height = 3.4)
+"CEBPD" %>% pf_evo_dotplot() # gain
+"VWA1" %>% pf_evo_dotplot() # gain
+"NKX2-3" %>% pf_evo_dotplot() # gain
+dev.off()
+```
+
+
+```{r dotplot_evo_twostep_sta2, fig.width=3, fig.height=3.4, eval = F}
+pdf(file = "./plots/evo_3_con.pdf", width = 3, height = 3.4)
+"FOXF2" %>% pf_evo_dotplot() # conserved
+"GATA4" %>% pf_evo_dotplot() # conserved
+"IRX3" %>% pf_evo_dotplot() # conserved
+"PPARD" %>% pf_evo_dotplot() # conserved
+"CFH" %>% pf_evo_dotplot() # conserved
+"DHH" %>% pf_evo_dotplot() # conserved
+"KAZALD1" %>% pf_evo_dotplot() # conserved
+"LOX" %>% pf_evo_dotplot() # conserved
+"PI16" %>% pf_evo_dotplot() # conserved
+"SULF1" %>% pf_evo_dotplot()
+
+dev.off()
+
+
+"ERG" %>% pf_evo_dotplot() # conserved
+
+pdf(file = "./plots/evo_3_con2.pdf", width = 3, height = 3.4)
+"CEBPB" %>% pf_evo_dotplot() # conserved
+dev.off()
+
+
+```
+
+```{r dotplot_evo_twostep_sta3, fig.width=3, fig.height=3.4, eval = F}
+"SPOCK1" %>% pf_evo_dotplot() # gain
+"HOXA10" %>% pf_evo_dotplot() # gain
+
+"TOX3" %>% pf_evo_dotplot() # less
+"UCP2" %>% pf_evo_dotplot() # less
+"VIT" %>% pf_evo_dotplot() # less
+"VMO1" %>% pf_evo_dotplot() # less
+"APLNR" %>% pf_evo_dotplot()
+"ALB" %>% pf_evo_dotplot()
+"ANGPTL4" %>% pf_evo_dotplot()
+
+"MAF" %>% pf_evo_dotplot() # expansion
+"PBX1" %>% pf_evo_dotplot() # expansion
+"OIT3" %>% pf_evo_dotplot() # expansion
+"RELN" %>% pf_evo_dotplot() # expansion
+"COL5A2" %>% pf_evo_dotplot() # expansion
+"LYVE1" %>% pf_evo_dotplot() # expansion
+"CD36" %>% pf_evo_dotplot() # expansion
+```
+
+
+### try
+```{r fig.width=9, fig.height=3, eval = F}
+HMm_evolution %>% 
+  filter(HM != 0) %>%
+  #filter(n_organ_H < 2 | n_organ_M < 2) %>%
+  ggplot() +
+  geom_bar(mapping = aes(cluster, fill = HM)) +
+  facet_grid(~evo_HM)
+
+
+HMm_evolution %>% 
+  filter(Hm %in% c(1, -1)) %>%
+  ggplot() +
+  geom_bar(mapping = aes(cluster, fill = Hm)) +
+  facet_grid(~evo_Hm)
+
+HMm_evolution %>% 
+  filter(Mm %in% c(1, -1)) %>%
+  ggplot() +
+  geom_bar(mapping = aes(cluster, fill = Mm)) +
+  facet_grid(~evo_Mm)
+```
+
+
+```{r fig.width=10, fig.height=9, eval = F}
+HMm_evolution %>% 
+  filter(HMm != 0) %>%
+  ggplot() +
+  geom_bar(mapping = aes(cluster, fill = HMm)) +
+  facet_wrap(~Evolution)
+
+```
+
+
+## piechart
+```{r pie_evolution_paired, fig.width=9, fig.height=3}
+# evo
+HMm_evolution %>%
+  mutate(evo_HM_major = if_else(Evolution_major == "Conserved", "Cross-mammal conserved", evo_HM_major %>% as.character()),
+         evo_Hm_major = if_else(Evolution_major == "Conserved", "Cross-mammal conserved", evo_Hm_major %>% as.character()),
+         evo_Mm_major = if_else(Evolution_major == "Conserved", "Cross-mammal conserved", evo_Mm_major %>% as.character())) %>%
+  mutate(evo_HM_major = evo_HM_major %>% factor(levels = c("Cross-mammal conserved", "Conserved", "Addition", "Subtraction", "Exchange", "Not/lowly expressed")),
+         evo_Hm_major = evo_Hm_major %>% factor(levels = c("Cross-mammal conserved", "Conserved", "Addition", "Subtraction", "Exchange", "Not/lowly expressed")),
+         evo_Mm_major = evo_Mm_major %>% factor(levels = c("Cross-mammal conserved", "Conserved", "Addition", "Subtraction", "Exchange", "Not/lowly expressed"))) %>%
+  select(gene, evo_HM_major, evo_Hm_major, evo_Mm_major) %>% unique() %>%
+  pivot_longer(cols = c(evo_HM_major, evo_Hm_major, evo_Mm_major),
+               names_to = "homo", 
+               values_to = "evolution") %>%
+  filter(evolution != "Not/lowly expressed") %$% 
+  table(evolution, homo) %>% as.data.frame %>% 
+  mutate(homo = factor(homo, levels = c("evo_HM_major", "evo_Hm_major", "evo_Mm_major"))) %>%
+  group_by(homo) %>%
+  mutate(Percent = Freq/sum(Freq),
+         text_y = (cumsum(Percent)-Percent/2)) %>%
+  ungroup() %>%
+  ggplot() +
+  facet_wrap(~homo, nrow = 1) +
+  geom_bar(mapping = aes(1, Percent, fill = evolution, group = homo),
+           position = "fill", stat = "identity") +
+  coord_polar(theta = "y", direction = -1) +
+  #scale_fill_brewer(palette = "Set3") +
+    scale_fill_manual(values = c(color_evo_major[1] %>% setNames("Cross-mammal conserved"), color_evo4)) +
+  geom_text(mapping = aes(x = 1.2, y = text_y, group = homo,
+                label = str_glue("{scales::percent(Percent, accuracy = 0.1)}\n n = {Freq}")), 
+            size=3) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank())
+
+#ggsave(filename = "./plots/pie.pdf", width = 9, height = 3)
+```
+
+
+
+
+## Heatmap
+```{r heatmap_evolution_HMm, fig.width=6, fig.height=10}
+#pdf("./plots/evo_hm.pdf", width = 6, height = 10)
+#png("./plots/evo_hm.png", width = 6*300, height = 10*300, res = 300)
+pheatmap::pheatmap(evoData_wider[,-c(1:8)], cluster_rows = F, cluster_cols = F,
+                   annotation_row = evoData_wider[,c(1:5), drop = F], color = c("royalblue", "red"),
+                   show_rownames = F, 
+                   gaps_row = table(evoData_wider$Evolution_major) %>% cumsum(),
+                   annotation_colors = list(evo_HM_major = color_evo4,
+                                            evo_Mm_major = color_evo4,
+                                            evo_Hm_major = color_evo4,
+                                            Evolution_major = color_evo_major
+                                            ))
+#dev.off()
+```
+
+
+## illustrator
+```{r line_evolution_HMm, fig.width=5, fig.height=10, eval = F}
+evoData %>% 
+  dplyr::select(gene, n_organ_m, n_organ_M, n_organ_H, Evolution) %>%
+  unique() %>%
+  set_colnames(value = c("gene", "m", "M", "H", "Evolution")) %>%
+  pivot_longer(cols = c(m, M, H), values_to = "n_organ") %>%
+  mutate(name = factor(name, levels = c("m", "M", "H"))) %>%
+  mutate(Evolution = revLevels(Evolution)) %>%
+  ggplot() +
+  geom_line(mapping = aes(name, n_organ, color = Evolution, group = gene), 
+            position = position_jitter(width = 0, height = 0.15),
+            show.legend = F) +
+  facet_wrap(Evolution~., ncol = 3, strip.position = "top") +
+  scale_x_discrete(expand = expansion(0.1))
+```
+
+
+## PieChart2
+```{r pie_evolution_HMm, eval = F}
+
+evoData_wider %$%
+  table(Evolution_major) %>% as.data.frame() %>%
+  mutate(Percent = Freq/sum(Freq),
+         text_y = (cumsum(Percent)-Percent/2)) %>%
+  mutate(Evolution_major = factor(Evolution_major, levels = rev(levels(Evolution_major)))) %>%
+  ggplot() +
+  geom_bar(mapping = aes(1, Percent, fill = Evolution_major),
+           position = "fill", stat = "identity", show.legend = F) +
+  geom_text(mapping = aes(x = 1.2, y = text_y, 
+                label = str_glue("{Evolution_major}\n{scales::percent(Percent, accuracy = 0.1)}\n n = {Freq}")), 
+            size=3) +
+  coord_polar(theta = "y", direction = -1) +
+  scale_fill_manual(values = color_evo_major) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank())
+
+
+
+evoData_wider %>%
+  filter(Evolution_major == "Addition") %$%
+  table(Evolution) %>% as.data.frame() %>%
+  dplyr::filter(Freq > 0) %>%
+  mutate(Percent = Freq/sum(Freq),
+         text_y = (cumsum(Percent)-Percent/2)) %>%
+  #mutate(Evolution = droplevels(Evolution)) %>%
+  mutate(Evolution = factor(Evolution, levels = rev(levels(Evolution)))) %>%
+  ggplot() +
+  geom_bar(mapping = aes(1, Percent, fill = Evolution),
+           position = "fill", stat = "identity") +
+  geom_text(mapping = aes(x = 1.2, y = text_y, 
+                label = str_glue("{scales::percent(Percent, accuracy = 0.1)}\n n = {Freq}")), 
+            size=3) +
+  coord_polar(theta = "y", direction = -1) +
+  #scale_fill_manual(values = color_evo) +
+  labs(x = NULL, y = NULL, title = "Evolutionarily successive Addition ") +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank()) 
+
+evoData_wider %>%
+  filter(Evolution_major == "Subtraction") %$%
+  table(Evolution) %>% as.data.frame() %>%
+  dplyr::filter(Freq > 0) %>%
+  mutate(Percent = Freq/sum(Freq),
+         text_y = (cumsum(Percent)-Percent/2)) %>%
+  #mutate(Evolution = droplevels(Evolution)) %>%
+  mutate(Evolution = factor(Evolution, levels = rev(levels(Evolution)))) %>%
+  ggplot() +
+  geom_bar(mapping = aes(1, Percent, fill = Evolution),
+           position = "fill", stat = "identity") +
+  geom_text(mapping = aes(x = 1.2, y = text_y, 
+                label = str_glue("{scales::percent(Percent, accuracy = 0.1)}\n n = {Freq}")), 
+            size=3) +
+  coord_polar(theta = "y", direction = -1) +
+  #scale_fill_manual(values = color_evo) +
+  labs(x = NULL, y = NULL, title = "Evolutionarily successive Subtraction ") +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank()) 
+
+
+```
+
+## PieChart temporary
+```{r pie_evolution_HMm_temporary, eval = F}
+
+evoData_wider %>%
+  filter(Evolution == "Addition then Subtraction") %$%
+  table(evo_Hm_major) %>% as.data.frame() %>%
+  dplyr::filter(Freq > 0) %>%
+  mutate(Percent = Freq/sum(Freq),
+         text_y = (cumsum(Percent)-Percent/2)) %>%
+  #mutate(Evolution = droplevels(Evolution)) %>%
+  mutate(evo_Hm_major = factor(evo_Hm_major, levels = rev(levels(evo_Hm_major)))) %>%
+  ggplot() +
+  geom_bar(mapping = aes(1, Percent, fill = evo_Hm_major),
+           position = "fill", stat = "identity") +
+  geom_text(mapping = aes(x = 1.2, y = text_y, 
+                label = str_glue("{scales::percent(Percent, accuracy = 0.1)}\n n = {Freq}")), 
+            size=3) +
+  coord_polar(theta = "y", direction = -1) +
+  scale_fill_manual(values = color_evo7) +
+  labs(x = NULL, y = NULL, title = "Addition then subtraction") +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank()) 
+
+# ggsave(filename = "./plots/evo_temp_ats.pdf", width = 4, height = 4)
+
+
+evoData_wider %>%
+  filter(Evolution == "Subtraction then Addition") %$%
+  table(evo_Mm) %>% as.data.frame() %>%
+  dplyr::filter(Freq > 0) %>%
+  mutate(Percent = Freq/sum(Freq),
+         text_y = (cumsum(Percent)-Percent/2)) %>%
+  #mutate(Evolution = droplevels(Evolution)) %>%
+  mutate(evo_Mm = factor(evo_Mm, levels = rev(levels(evo_Mm)))) %>%
+  ggplot() +
+  geom_bar(mapping = aes(1, Percent, fill = evo_Mm),
+           position = "fill", stat = "identity") +
+  geom_text(mapping = aes(x = 1.2, y = text_y, 
+                label = str_glue("{scales::percent(Percent, accuracy = 0.1)}\n n = {Freq}")), 
+            size=3) +
+  coord_polar(theta = "y", direction = -1) +
+  scale_fill_manual(values = color_evo7) +
+  labs(x = NULL, y = NULL, title = "Subtraction then Addition") +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank()) 
+
+# ggsave(filename = "./plots/evo_temp_sta2.pdf", width = 4, height = 4)
+```
+
+## Tile
+```{r Tile_evolution_HMm, fig.width=5, fig.height=8, eval = F}
+
+
+evoData %>% 
+  select(gene, evo_HM_major, evo_Mm_major, 
+         Evolution, Evolution_major) %>% unique() %>%
+  mutate(gene_order = 1:nrow(.)) %>%
+  pivot_longer(cols = c(evo_HM_major, evo_Mm_major, 
+                        Evolution, Evolution_major),
+               names_to = "homo", 
+               values_to = "evolution") %>%
+  mutate(homo = factor(homo, levels = c("evo_Mm_major","evo_HM_major",  "evo_Hm_major", "Evolution", "Evolution_major"))) %>%
+  ggplot() +
+  geom_tile(mapping = aes(homo, gene_order, fill = evolution)) +
+  scale_fill_manual(values = c(color_evo4, color_evo_major)) +
+  guides(fill = guide_legend(ncol = 1)) +
+  scale_y_continuous(expand = expansion(0)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+## Histogram
+```{r histogram_evolution_HMm_conserved, fig.width=3, fig.height=3}
+HMm_evolution %>% 
+  filter(Evolution_major == "Conserved") %>% 
+  mutate(n_organ = n_organ_H) %>%
+  distinct(gene, n_organ) %>% 
+  ggplot(mapping = aes(n_organ)) +
+  geom_bar()#fill = color_evo_major["Conserved"]) #+ ggbreak::scale_y_cut(c(45))
+```
+```{r dotplot_evo_twostep_conserved_then_conserved22, fig.width=3, fig.height=3.4, eval = F}
+pdf(file = "./plots/evo_3_ctc_tf4_ac6.pdf", width = 3, height = 3.4)
+"FOXF2" %>% pf_evo_dotplot() # conserved
+"GATA4" %>% pf_evo_dotplot() # conserved
+"PPARD" %>% pf_evo_dotplot() # conserved
+"TOX" %>% pf_evo_dotplot() # conserved
+
+"COL8A1" %>% pf_evo_dotplot() # conserved
+"DHH" %>% pf_evo_dotplot() # conserved
+"FBLN5" %>% pf_evo_dotplot() # conserved
+"KAZALD1" %>% pf_evo_dotplot()
+"LOX" %>% pf_evo_dotplot() # 
+"PI16" %>% pf_evo_dotplot() # 
+
+
+dev.off()
+```
+
+
+# Dotplot
+```{r fig.width=7, fig.height=4}
+homoid_mnn$Cluster %<>% factor(levels = color_cluster_HMm %>% names())
+pl_HM <- function(object, features, cap_value) {
+  obj1 <- object[, object$Species == "Human"]
+  obj2 <- object[, object$Species == "Macaque"]
+  pl_dotplot(data = obj1 %>% GetAssayData(), 
+           features = features, 
+           group_by = obj1$Cluster, 
+           gradientn_colors = color_dotplot_hsa, 
+           cap_value = cap_value, do_scale = T,
+           title = "Human") +
+    #scale_size_area(max_size = 6) +
+    coord_fixed(1) |
+  pl_dotplot(data = obj2 %>% GetAssayData(), 
+           features = features, 
+           group_by = obj2$Cluster, 
+           gradientn_colors = color_dotplot_mcc, 
+           cap_value = cap_value, do_scale = T,
+           title = "Macaque") +
+    #scale_size_area(max_size = 6) +
+    coord_fixed(1) 
+}
+markers <- c(
+  #"PECAM1", "CDH5", "KDR",
+  "MFSD2A", "Foxf2", #"Foxq1", #"Pglyrp1",
+  "FOXF1", "CA4", #"NCKAP5" "RGS5", "FENDRR",#"LHX6", #"Foxf1", #"Tmem100", #"KIT",
+"CLEC1B",  "Oit3", #"Gata4",# "Mrc1",
+"PBX1",#"Igfbp5",  #"IRX3", "HOXA7", "RARB", "Notch4",
+"IRX3","ZBTB16", #"HOXB6", "CP", 
+"FGF12",#"Nr5a1", "Star", "Gata6", "Nfic", "HOXD8",
+#"FBLN5",
+"LOX", "GJA5", 
+"GJA4",#"CXCR4", 
+#"FABP4",
+"MEOX2", #"MEOX1", "EBF3", "SPARCL1", "COL4A1", "ITGA6",
+"ACKR1", #"CPE", "VWF",
+"PROX1", "PDPN"
+) %>% toupper()
+
+pl_HM(object = homoid_mnn, features = markers, cap_value = NULL)
+
+ggsave(filename = "plots/pl_HM_markers.pdf", width = 8, height = 5)
+```
+
